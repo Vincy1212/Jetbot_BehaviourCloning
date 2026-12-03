@@ -6,36 +6,50 @@ import pybullet as p
 import pybullet_data
 from bc_controller import JetBotBCController
 
-# --- 1. MAIN SETTINGS ---
-SIDE_MARGIN_M = 0.03        # Free road clearance on each side of the robot (3 cm)
-TEX_W, TEX_H = 1600, 2000   # Track image size in pixels
-ROAD_HALF_PX = 80           # Half-width of the asphalt road (160 px total)
+# settings
+# Define the physical clearance around the robot so the track is wide enough
+# to allow smooth turns without immediately hitting the borders
+SIDE_MARGIN_M = 0.03
+# Set a high resolution for the procedural track texture so the edges
+# look sharp when viewed close up by the simulated camera
+TEX_W = 1600
+TEX_H = 2000
+ROAD_HALF_PX = 80
 
-# Driving parameters (matched to virtual data collection)
-MAX_SPEED = 0.50            # Maximum forward speed in simulation
-STEER_SENSITIVITY = 0.80    # How sharply the robot turns
-STEER_GAIN = 1.3            # Steering multiplier
-CONTROL_EVERY_N_STEPS = 12  # Run AI prediction every 12 steps (240 Hz / 12 = 20 FPS)
+# Driving parameters for autonomous evaluation: allow a slightly higher max speed
+# (0.50) to test how well the model generalizes across different speeds
+MAX_SPEED = 0.50
+STEER_SENSITIVITY = 0.80
 
-# Observer camera movement speeds
+# A gain multiplier helps the robot react decisively on sharp corners
+# where regression models tend to slightly understeer toward the mean
+STEER_GAIN = 1.3
+
+# PyBullet runs its physics engine at 240 Hz by default. Capturing every 12 steps
+# gives 20 FPS, which matches a realistic camera frame rate and avoids saving
+# redundant, nearly identical consecutive images
+CAPTURE_EVERY_N_STEPS = 12
+
+# Movement speeds for the 3D observer camera so we can inspect the robot easily
 CAM_PAN_SPEED = 0.025
 CAM_ZOOM_SPEED = 0.04
 
-# File paths
+# File and folder paths
 script_dir = os.path.dirname(os.path.abspath(__file__))
 URDF_PATH = os.path.join(script_dir, "jetbot.urdf")
 TEXTURE_PATH = os.path.join(script_dir, "custom_jetbot_track.png")
 MODEL_PATH = os.path.join(script_dir, "best_bc_resnet18.pth")
 
-
-# --- 2. TRACK CURVE & RANDOM CIRCUIT GENERATOR ---
+# generate a closed Catmull-Rom spline from a list of control points.
+# he curve passes directly through every waypoint keeping tangent continuity, giving smooth, realistic corners
 def interpolate_track(points, samples_per_seg=80):
-    """Creates a smooth closed curve passing through all control points."""
     n = len(points)
     curve = []
     for i in range(n):
-        p0, p1 = points[(i - 1) % n], points[i]
-        p2, p3 = points[(i + 1) % n], points[(i + 2) % n]
+        p0 = points[(i - 1) % n]
+        p1 = points[i]
+        p2 = points[(i + 1) % n]
+        p3 = points[(i + 2) % n]
 
         t = np.linspace(0, 1, samples_per_seg, endpoint=False)[:, None]
         pt = 0.5 * (
@@ -48,24 +62,29 @@ def interpolate_track(points, samples_per_seg=80):
     return np.vstack(curve)
 
 
+# Generates an unseen circuit with random corners
+# Testing on a newly generated track verifies that the network truly learned
+# lane following rather than memorizing the training track layout
 def create_random_waypoints():
-    """Generates a random closed track with hairpins, S-curves, and straights."""
     rng = np.random.default_rng()
-    min_gap_px = (ROAD_HALF_PX + 14) * 2.4  # Prevents the road from overlapping itself
+    # Minimum pixel distance required between non adjacent sections so the road never self intersects
+    min_gap_px = (ROAD_HALF_PX + 14) * 2.4
 
     for _ in range(250):
         n_corners = int(rng.integers(7, 10))
         angles = np.sort(rng.uniform(0, 2.0 * np.pi, size=n_corners))
+        # Reject layouts where two consecutive vertices are angularly too close
         if np.min(np.diff(np.append(angles, angles[0] + 2.0 * np.pi))) < 0.35:
             continue
 
         radii = rng.uniform(0.25, 0.46, size=n_corners)
         base_pts = np.column_stack([radii * np.cos(angles), radii * np.sin(angles)])
 
-        # Push edge midpoints inward or outward to form chicanes and tight turns
+        # Perturb edge midpoints inward or outward to create realistic S-curves and hairpins
         detailed_pts = []
         for i in range(n_corners):
-            p_a, p_b = base_pts[i], base_pts[(i + 1) % n_corners]
+            p_a = base_pts[i]
+            p_b = base_pts[(i + 1) % n_corners]
             detailed_pts.append(p_a)
 
             edge = p_b - p_a
@@ -77,16 +96,19 @@ def create_random_waypoints():
                 shift = inward * rng.uniform(0.08, 0.24) if rng.random() < 0.75 else -inward * rng.uniform(0.06, 0.16)
                 detailed_pts.append(mid + normal * shift)
 
+        # Normalize generated points to fit cleanly inside the mat margins
         pts = np.array(detailed_pts, dtype=np.float64)
-        min_xy, max_xy = pts.min(axis=0), pts.max(axis=0)
+        min_xy = pts.min(axis=0)
+        max_xy = pts.max(axis=0)
         pts_norm = (pts - min_xy) / np.maximum(max_xy - min_xy, 1e-6)
         pts_norm[:, 0] = 0.14 + pts_norm[:, 0] * 0.72
         pts_norm[:, 1] = 0.11 + pts_norm[:, 1] * 0.78
 
+        # Randomly flip direction so the model is tested on both clockwise and counter clockwise turns
         if rng.random() < 0.5:
             pts_norm = pts_norm[::-1]
 
-        # Check that non-adjacent track sections stay safely separated
+        # Compute pairwise distances between sampled curve points to ensure no overlap occurs
         test_curve = interpolate_track(pts_norm * np.array([TEX_W, TEX_H]), samples_per_seg=25)
         n_test = len(test_curve)
         dists = np.linalg.norm(test_curve[:, None, :] - test_curve[None, :, :], axis=-1)
@@ -96,7 +118,7 @@ def create_random_waypoints():
         if np.min(dists[idx_diff > int(n_test * 0.12)]) >= min_gap_px:
             return pts_norm
 
-    # Fallback layout if random search hits max attempts
+    # Safe fallback circuit if random generation fails to find a non-overlapping track
     return np.array([
         [0.16, 0.72], [0.16, 0.30], [0.28, 0.12], [0.45, 0.28],
         [0.56, 0.42], [0.68, 0.14], [0.85, 0.22], [0.84, 0.65],
@@ -104,8 +126,8 @@ def create_random_waypoints():
     ], dtype=np.float64)
 
 
+# Draws an oriented checkered start/finish line perpendicular to the road tangent
 def draw_start_line(img, p_curr, p_next):
-    """Draws a black-and-white checkered start/finish line across the road."""
     tangent = (p_next - p_curr) / (np.linalg.norm(p_next - p_curr) + 1e-8)
     normal = np.array([-tangent[1], tangent[0]])
 
@@ -122,8 +144,9 @@ def draw_start_line(img, p_curr, p_next):
             cv2.fillPoly(img, [corners], color)
 
 
+# Loads the existing track image if present, or builds a new random track texture
+# returning the centerline points and start index
 def load_or_build_track(save_path):
-    """Loads the existing track texture or draws a new random circuit if missing."""
     exists = os.path.exists(save_path)
 
     if exists:
@@ -139,7 +162,7 @@ def load_or_build_track(save_path):
         print(f"'{os.path.basename(save_path)}' not found. Generating a new random track...")
         waypoints = create_random_waypoints()
 
-    # Resample 1,200 evenly spaced points along the closed centerline
+    # Resample 1200 uniformly spaced points along the curve arc length
     dense = interpolate_track(waypoints * np.array([TEX_W, TEX_H]), samples_per_seg=80)
     seg_lens = np.linalg.norm(np.diff(np.vstack([dense, dense[0]]), axis=0), axis=1)
     cum_len = np.concatenate([[0.0], np.cumsum(seg_lens)])
@@ -151,7 +174,6 @@ def load_or_build_track(save_path):
 
     if not exists:
         rng = np.random.default_rng()
-        # Green grass background with subtle texture noise
         img = np.full((TEX_H, TEX_W, 3), (54, 138, 52), dtype=np.uint8)
         noise = rng.integers(-8, 9, size=(TEX_H, TEX_W, 1), dtype=np.int16)
         img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
@@ -159,7 +181,7 @@ def load_or_build_track(save_path):
         poly = track_pts.astype(np.int32).reshape((-1, 1, 2))
         kerb_w = 14
 
-        # White outer kerbs + red kerb highlights in sharp corners
+        # Draw white kerbs and red corner highlights matching the visual style of training data
         cv2.polylines(img, [poly], True, (242, 242, 242), (ROAD_HALF_PX + kerb_w) * 2, cv2.LINE_AA)
         for i in range(0, 1200, 14):
             v1 = track_pts[i] - track_pts[(i - 14) % 1200]
@@ -169,11 +191,10 @@ def load_or_build_track(save_path):
                 if len(seg) > 1:
                     cv2.polylines(img, [seg], False, (36, 36, 215), (ROAD_HALF_PX + kerb_w) * 2, cv2.LINE_AA)
 
-        # White lane edge lines and dark gray asphalt
         cv2.polylines(img, [poly], True, (235, 235, 235), (ROAD_HALF_PX + 5) * 2, cv2.LINE_AA)
         cv2.polylines(img, [poly], True, (45, 45, 48), ROAD_HALF_PX * 2, cv2.LINE_AA)
 
-        # Place start/finish line on the straightest section
+        # Find the point with minimum curvature so the robot always spawns on a straight section
         curvatures = []
         for i in range(1200):
             v1 = track_pts[i] - track_pts[(i - 20) % 1200]
@@ -183,11 +204,12 @@ def load_or_build_track(save_path):
         start_idx = int(np.argmin(curvatures))
         draw_start_line(img, track_pts[start_idx], track_pts[(start_idx + 5) % 1200])
 
-        # White directional arrows along the centerline
+        # Draw directional arrows along the centerline except right over the start line
         for i in range(0, 1200, 32):
             if min((i - start_idx) % 1200, (start_idx - i) % 1200) < 25:
                 continue
-            p_curr, p_next = track_pts[i], track_pts[(i + 5) % 1200]
+            p_curr = track_pts[i]
+            p_next = track_pts[(i + 5) % 1200]
             tangent = (p_next - p_curr) / (np.linalg.norm(p_next - p_curr) + 1e-8)
             normal = np.array([-tangent[1], tangent[0]])
             arrow = np.array([
@@ -200,36 +222,41 @@ def load_or_build_track(save_path):
         cv2.rectangle(img, (4, 4), (TEX_W - 5, TEX_H - 5), (25, 25, 25), 10)
         cv2.imwrite(save_path, img)
     else:
+        # Locate the standard starting position on the known circuit
         target_px = np.array([0.16 * TEX_W, 0.52 * TEX_H])
         start_idx = int(np.argmin(np.linalg.norm(track_pts - target_px, axis=1)))
 
     return track_pts, start_idx
 
 
-# --- 3. PYBULLET WORLD & MODEL SETUP ---
+# Load the trained PyTorch neural network wrapper before starting the simulation
 controller = JetBotBCController(MODEL_PATH)
 print(f"Loaded BC model on: {controller.device}")
 
 track_pts_px, start_idx = load_or_build_track(TEXTURE_PATH)
 
+# Initialize PyBullet GUI and gravity
 p.connect(p.GUI)
 p.setAdditionalSearchPath(pybullet_data.getDataPath())
 p.setGravity(0, 0, -9.81)
 
-# Load robot and scale the floor mat so the road matches the robot's width + margins
+# Load JetBot URDF and compute its bounding box width to scale the floor mat
 robot_id = p.loadURDF(URDF_PATH, basePosition=[0, 0, 0.05])
-min_y, max_y = float("inf"), float("-inf")
+min_y = float("inf")
+max_y = float("-inf")
 for link in range(-1, p.getNumJoints(robot_id)):
     box_min, box_max = p.getAABB(robot_id, link)
-    min_y, max_y = min(min_y, box_min[1]), max(max_y, box_max[1])
+    min_y = min(min_y, box_min[1])
+    max_y = max(max_y, box_max[1])
 
 robot_width_m = float(np.clip(max_y - min_y, 0.10, 0.25))
 lane_width_m = robot_width_m + 2.0 * SIDE_MARGIN_M
 MAT_W = lane_width_m / ((2.0 * ROAD_HALF_PX) / TEX_W)
 MAT_H = MAT_W * (TEX_H / TEX_W)
 
-# Create textured floor mesh
-hw, hh = MAT_W / 2.0, MAT_H / 2.0
+# Build a custom flat ground mesh with explicit UV mapping for crisp 1:1 texture rendering
+hw = MAT_W / 2.0
+hh = MAT_H / 2.0
 floor_col = p.createCollisionShape(p.GEOM_BOX, halfExtents=[hw, hh, 0.01])
 floor_vis = p.createVisualShape(
     p.GEOM_MESH,
@@ -241,19 +268,20 @@ floor_vis = p.createVisualShape(
 floor_id = p.createMultiBody(0, floor_col, floor_vis, basePosition=[0, 0, -0.01])
 p.changeVisualShape(floor_id, -1, textureUniqueId=p.loadTexture(TEXTURE_PATH), specularColor=[0.05, 0.05, 0.05])
 
-# Convert pixel centerline into 3D world meters
+# Convert 2D image coordinates into 3D world meters
 track_m = np.column_stack([
     (track_pts_px[:, 0] / TEX_W - 0.5) * MAT_W,
     (0.5 - track_pts_px[:, 1] / TEX_H) * MAT_H,
 ])
 
-p_start, p_ahead = track_m[start_idx], track_m[(start_idx + 5) % len(track_m)]
+# Align the starting pose and yaw orientation with the local tangent of the track
+p_start = track_m[start_idx]
+p_ahead = track_m[(start_idx + 5) % len(track_m)]
 START_POS = [float(p_start[0]), float(p_start[1]), 0.04]
 START_ORN = p.getQuaternionFromEuler([0.0, 0.0, float(np.arctan2(p_ahead[1] - p_start[1], p_ahead[0] - p_start[0]))])
 CAM_DIST = max(MAT_W, MAT_H) * 0.95
 
-
-# --- 4. ROBOT HELPERS & CAMERA ---
+# Map joint and link names from the URDF to their integer IDs
 joints = {}
 for i in range(p.getNumJoints(robot_id)):
     info = p.getJointInfo(robot_id, i)
@@ -264,7 +292,7 @@ LEFT_WHEEL = joints["left_wheel_hinge"]
 RIGHT_WHEEL = joints["right_wheel_hinge"]
 CAMERA_LINK = joints["camera_link"]
 
-# Give tires grip while keeping chassis/caster frictionless
+# Apply high lateral friction to drive wheels for grip, and zero friction to the chassis
 for link in range(-1, p.getNumJoints(robot_id)):
     if link in (LEFT_WHEEL, RIGHT_WHEEL):
         p.changeDynamics(robot_id, link, lateralFriction=1.5, spinningFriction=0.02, rollingFriction=0.005)
@@ -272,11 +300,13 @@ for link in range(-1, p.getNumJoints(robot_id)):
         p.changeDynamics(robot_id, link, lateralFriction=0.0, spinningFriction=0.0, rollingFriction=0.0)
 
 
+# Sends normalized [-1, 1] wheel velocity commands to the left and right motors
 def set_motors(left, right, max_rad=16.0):
     p.setJointMotorControl2(robot_id, LEFT_WHEEL, p.VELOCITY_CONTROL, targetVelocity=left * max_rad, force=5.0)
     p.setJointMotorControl2(robot_id, RIGHT_WHEEL, p.VELOCITY_CONTROL, targetVelocity=right * max_rad, force=5.0)
 
 
+# Resets the robot back to the starting line
 def reset_to_start():
     p.resetBasePositionAndOrientation(robot_id, START_POS, START_ORN)
     p.resetBaseVelocity(robot_id, [0, 0, 0], [0, 0, 0])
@@ -284,10 +314,12 @@ def reset_to_start():
     p.resetDebugVisualizerCamera(CAM_DIST, 0.0, -65.0, [0.0, 0.0, 0.0])
 
 
+# Teleports the robot close to a random track border angled outward to evaluate
+# if the trained model can autonomously recover from near-off-track states
 def spawn_off_center():
-    """Teleports the robot near a random road edge to test recovery."""
     idx = np.random.randint(0, len(track_m))
-    p_curr, p_next = track_m[idx], track_m[(idx + 5) % len(track_m)]
+    p_curr = track_m[idx]
+    p_next = track_m[(idx + 5) % len(track_m)]
     tangent = (p_next - p_curr) / (np.linalg.norm(p_next - p_curr) + 1e-8)
     normal = np.array([-tangent[1], tangent[0]])
 
@@ -300,9 +332,11 @@ def spawn_off_center():
     set_motors(0.0, 0.0)
 
 
+# Randomizes light source position and floor brightness to verify lighting robustness
 def randomize_lighting():
-    """Changes scene brightness and light angle to test visual robustness."""
-    lx, ly, lz = np.random.uniform(-4, 4), np.random.uniform(-4, 4), np.random.uniform(0.8, 4.5)
+    lx = np.random.uniform(-4, 4)
+    ly = np.random.uniform(-4, 4)
+    lz = np.random.uniform(0.8, 4.5)
     p.configureDebugVisualizer(lightPosition=[lx, ly, lz])
 
     bright = np.random.uniform(0.45, 1.35)
@@ -320,10 +354,11 @@ def randomize_lighting():
     print(f"Lighting -> Brightness: {bright:.2f}")
 
 
+# Captures a 224x224 BGR frame from the front camera matching the neural network input size
 def get_camera_bgr(width=224, height=224):
-    """Captures a 224x224 BGR frame from the JetBot's front camera."""
     state = p.getLinkState(robot_id, CAMERA_LINK, computeForwardKinematics=True)
-    pos, orn = np.array(state[4]), state[5]
+    pos = np.array(state[4])
+    orn = state[5]
     rot = np.array(p.getMatrixFromQuaternion(orn)).reshape(3, 3)
 
     view = p.computeViewMatrix(pos.tolist(), (pos + rot[:, 0] * 0.5).tolist(), rot[:, 2].tolist())
@@ -334,8 +369,8 @@ def get_camera_bgr(width=224, height=224):
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
+# Reads keyboard shortcuts and moves the 3D observer camera
 def handle_keys():
-    """Reads keyboard shortcuts and 3D observer camera controls."""
     keys = p.getKeyboardEvents()
     cam = p.getDebugVisualizerCamera()
     yaw, pitch, dist, target = cam[8], cam[9], cam[10], list(cam[11])
@@ -378,11 +413,12 @@ def handle_keys():
         bool(keys.get(ord("q"), 0) & p.KEY_WAS_TRIGGERED),
     )
 
-
-# --- 5. MAIN SIMULATION LOOP ---
+# Initialize state variables before starting the main evaluation loop
 reset_to_start()
 autopilot = True
-steering = left_cmd = right_cmd = 0.0
+steering = 0.0
+left_cmd = 0.0
+right_cmd = 0.0
 last_time = time.perf_counter()
 fps = 0.0
 
@@ -406,8 +442,8 @@ try:
         if quit_sim:
             break
 
-        # Run neural network inference at 20 Hz
-        if step % CONTROL_EVERY_N_STEPS == 0:
+        # Query the neural network every 12 physics steps (20 Hz control loop)
+        if step % CAPTURE_EVERY_N_STEPS == 0:
             now = time.perf_counter()
             fps = 1.0 / max(now - last_time, 1e-6)
             last_time = now
@@ -415,17 +451,22 @@ try:
             frame = get_camera_bgr(224, 224)
 
             if autopilot:
+                # Predict steering angle and slow down automatically during sharp turns
                 action = controller.predict(frame)
                 steering = float(np.clip(action[0] * STEER_GAIN, -1.0, 1.0))
                 throttle = 1.0 - 0.45 * abs(steering)
+
+                # Differential drive mixing to compute left and right wheel speeds
                 base_v = throttle * MAX_SPEED
                 turn_v = steering * STEER_SENSITIVITY * MAX_SPEED
                 left_cmd = float(np.clip(base_v + turn_v, -1.0, 1.0))
                 right_cmd = float(np.clip(base_v - turn_v, -1.0, 1.0))
             else:
-                steering = left_cmd = right_cmd = 0.0
+                steering = 0.0
+                left_cmd = 0.0
+                right_cmd = 0.0
 
-            # Draw HUD preview window
+            # Render telemetry HUD window to monitor inference FPS and predicted steering
             hud = cv2.resize(frame, (336, 336), interpolation=cv2.INTER_NEAREST)
             cv2.rectangle(hud, (0, 0), (336, 52), (20, 20, 20), -1)
             cv2.putText(
