@@ -1,0 +1,19 @@
+# Datasets
+bc_dataset/
+dataset_real*/
+dataset_gray*/
+
+# TorchScript / JIT caches
+*_jit.pt
+
+# Python cache & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Notebooks & IDE/OS clutter
+.ipynb_checkpoints/
+.vscode/
+.DS_Store
+Thumbs.db
