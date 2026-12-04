@@ -6,29 +6,31 @@ import pygame
 import pybullet as p
 import pybullet_data
 
-# 1. CONFIGURATION PARAMETERS
-SIDE_MARGIN_M = 0.03       # Free asphalt clearance on each side of the robot (3 cm)
-TEX_W, TEX_H = 1600, 2000  # Procedural track texture resolution in pixels
-ROAD_HALF_PX = 80          # Half-width of the asphalt lane in pixels (160 px total)
+# Lateral road clearance and high texture resolution so the simulated track
+# matches the exact physical proportions of the JetBot and renders good road edges
+SIDE_MARGIN_M = 0.03
+TEX_W = 1600
+TEX_H = 2000
+ROAD_HALF_PX = 80
 
-# Driving & Controller parameters
-MAX_CRUISE_SPEED = 0.35    # Maximum normalized forward/backward speed [-1.0, 1.0]
-STEER_SENSITIVITY = 0.80   # Differential steering responsiveness
-STICK_DEADZONE = 0.30      # Analog stick deadzone to prevent drift & accidental reverse
+# Driving parameters: cruise speed at 35% to keep manual driving smooth and preventing
+# physics instability during tight turns, a 30% deadzone avoids analog stick drift
+MAX_CRUISE_SPEED = 0.35
+STEER_SENSITIVITY = 0.80
+STICK_DEADZONE = 0.30
 
-# Free-camera parameters
-CAMERA_PAN_SPEED = 0.025   # Free-camera horizontal movement speed (meters per step)
-CAMERA_ZOOM_SPEED = 0.04   # Free-camera zoom speed (meters per step)
+# Movement speeds for panning and zooming the 3D observer camera
+CAMERA_PAN_SPEED = 0.025
+CAMERA_ZOOM_SPEED = 0.04
 
-# Resolve absolute file paths relative to this script's folder
+# Resolve file paths relative to this script so the simulation runs on any machine
 script_dir = os.path.dirname(os.path.abspath(__file__))
 urdf_path = os.path.join(script_dir, "jetbot.urdf")
 texture_path = os.path.join(script_dir, "custom_jetbot_track.png")
 
-
-# 2. PROCEDURAL TRACK GENERATION
+# Generates a closed Catmull-Rom spline passing directly through all control points
+# with continuous tangents so corners are smooth rather than polygonal
 def track(ctrl_pts, samples_per_seg=80):
-    """Interpolates a smooth, closed Catmull-Rom spline through control points."""
     n = len(ctrl_pts)
     curve = []
     for i in range(n):
@@ -51,38 +53,43 @@ def track(ctrl_pts, samples_per_seg=80):
     return np.vstack(curve)
 
 
+# Procedurally draws the top-down circuit texture with grass noise, kerbs, lane lines,
+# start/finish grid, and directional arrows to provide clear visual cues for the camera
 def generate_track_texture(save_path):
-    """Generates a top-down track texture with kerbs, boundaries, start line, and arrows."""
+    # Use a fixed random seed so the background grass texture remains identical across runs
     rng = np.random.default_rng(42)
     img = np.zeros((TEX_H, TEX_W, 3), dtype=np.uint8)
     img[:, :] = (54, 138, 52)
     noise = rng.integers(-8, 9, size=(TEX_H, TEX_W, 1), dtype=np.int16)
     img = np.clip(img.astype(np.int16) + noise, 0, 255).astype(np.uint8)
 
+    # Normalized [0, 1] circuit waypoints designed to include straights, hairpins, and S-curves
     waypoints_norm = np.array([
-        [0.16, 0.72],  # 0: Lower left straight
-        [0.16, 0.52],  # 1: Start/Finish checkered line
-        [0.16, 0.30],  # 2: Upper left straight
-        [0.21, 0.14],  # 3: Top-left hairpin entry
-        [0.33, 0.10],  # 4: Top-left hairpin apex
-        [0.43, 0.18],  # 5: Top-left hairpin exit
-        [0.46, 0.31],  # 6: Central chicane entry
-        [0.53, 0.37],  # 7: Central chicane apex
-        [0.61, 0.31],  # 8: Central chicane exit
-        [0.65, 0.17],  # 9: Top-right hairpin entry
-        [0.76, 0.10],  # 10: Top-right hairpin apex
-        [0.85, 0.19],  # 11: Top-right hairpin exit
-        [0.86, 0.40],  # 12: Upper right straight
-        [0.86, 0.65],  # 13: Lower right straight
-        [0.82, 0.85],  # 14: Bottom-right corner entry
-        [0.70, 0.91],  # 15: Bottom-right corner apex
-        [0.57, 0.85],  # 16: Lower S-curve entry
-        [0.48, 0.76],  # 17: Lower S-curve crest
-        [0.37, 0.76],  # 18: Lower S-curve exit
-        [0.27, 0.86],  # 19: Bottom-left corner
-        [0.18, 0.84],  # 20: Re-entry onto main straight
+        [0.16, 0.72],
+        [0.16, 0.52],
+        [0.16, 0.30],
+        [0.21, 0.14],
+        [0.33, 0.10],
+        [0.43, 0.18],
+        [0.46, 0.31],
+        [0.53, 0.37],
+        [0.61, 0.31],
+        [0.65, 0.17],
+        [0.76, 0.10],
+        [0.85, 0.19],
+        [0.86, 0.40],
+        [0.86, 0.65],
+        [0.82, 0.85],
+        [0.70, 0.91],
+        [0.57, 0.85],
+        [0.48, 0.76],
+        [0.37, 0.76],
+        [0.27, 0.86],
+        [0.18, 0.84],
     ], dtype=np.float64)
 
+    # Resample 1200 uniformly spaced points along the arc length so curvature checks
+    # are computed at consistent spatial intervals around the circuit
     pts_px = waypoints_norm * np.array([TEX_W, TEX_H])
     dense_pts = track(pts_px, samples_per_seg=80)
 
@@ -100,11 +107,11 @@ def generate_track_texture(save_path):
     poly_pts = track_pts.astype(np.int32).reshape((-1, 1, 2))
     kerb_w = 14
 
-    # Layer 1: Continuous white outer kerb base
+    # Draw continuous white outer kerbs first
     cv2.polylines(img, [poly_pts], isClosed=True, color=(242, 242, 242),
                   thickness=(ROAD_HALF_PX + kerb_w) * 2, lineType=cv2.LINE_AA)
 
-    # Layer 2: Alternating red kerb segments in high-curvature sections
+    # Overlay red kerb highlights on high-curvature segments to visually signal sharp turns
     for i in range(0, n_uniform, 14):
         p_prev = track_pts[(i - 14) % n_uniform]
         p_curr = track_pts[i]
@@ -118,13 +125,13 @@ def generate_track_texture(save_path):
                 cv2.polylines(img, [seg], isClosed=False, color=(36, 36, 215),
                               thickness=(ROAD_HALF_PX + kerb_w) * 2, lineType=cv2.LINE_AA)
 
-    # Layer 3: Crisp white inner lane borders and dark charcoal asphalt surface
+    # Draw white lane borders and dark asphalt surface inside
     cv2.polylines(img, [poly_pts], isClosed=True, color=(235, 235, 235),
                   thickness=(ROAD_HALF_PX + 5) * 2, lineType=cv2.LINE_AA)
     cv2.polylines(img, [poly_pts], isClosed=True, color=(45, 45, 48),
                   thickness=ROAD_HALF_PX * 2, lineType=cv2.LINE_AA)
 
-    # Layer 4: Checkered start/finish line on the left straight (y = 0.52)
+    # Draw a checkered start/finish line on the left straight as a visual landmark
     start_x = int(0.16 * TEX_W)
     start_y = int(0.52 * TEX_H)
     sq = 16
@@ -134,7 +141,7 @@ def generate_track_texture(save_path):
             cv2.rectangle(img, (start_x + c * sq, start_y + (r - 1) * sq),
                           (start_x + (c + 1) * sq, start_y + r * sq), col, -1)
 
-    # Layer 5: White directional chevrons aligned with the forward driving direction
+    # Draw white directional arrows along the centerline to indicate forward driving direction
     for i in range(20, n_uniform - 15, 32):
         p_curr = track_pts[i]
         p_next = track_pts[(i + 5) % n_uniform]
@@ -149,12 +156,13 @@ def generate_track_texture(save_path):
         cv2.polylines(img, [chevron], isClosed=False, color=(240, 240, 240),
                       thickness=7, lineType=cv2.LINE_AA)
 
+    # Add a dark border around the outer mat edges and save the generated PNG
     cv2.rectangle(img, (4, 4), (TEX_W - 5, TEX_H - 5), (25, 25, 25), 10)
     cv2.imwrite(save_path, img)
     return track_pts
 
 
-# 3. GAMEPAD (PYGAME) & PYBULLET INITIALIZATION
+# Initialize Pygame to read analog gamepad axes, keeping keyboard controls as fallback
 pygame.init()
 pygame.joystick.init()
 
@@ -168,19 +176,22 @@ else:
 
 track_pts_px = generate_track_texture(texture_path)
 
+# Connect to PyBullet GUI and configure Earth gravity
 p.connect(p.GUI)
 p.setAdditionalSearchPath(pybullet_data.getDataPath())
 p.setGravity(0, 0, -9.81)
 
-# Load JetBot temporarily at origin (yaw=0 -> facing +X) to measure its exact width
+# Load JetBot URDF temporarily at the origin to compute its exact bounding box width
 robot_id = p.loadURDF(urdf_path, basePosition=[0, 0, 0.05])
 
-min_y, max_y = float("inf"), float("-inf")
+min_y = float("inf")
+max_y = float("-inf")
 for link_idx in range(-1, p.getNumJoints(robot_id)):
     aabb_min, aabb_max = p.getAABB(robot_id, link_idx)
     min_y = min(min_y, aabb_min[1])
     max_y = max(max_y, aabb_max[1])
 
+# Scale the physical floor mat from the robot's measured width so the road proportions stay accurate
 robot_width_m = float(np.clip(max_y - min_y, 0.10, 0.25))
 lane_width_m = robot_width_m + 2.0 * SIDE_MARGIN_M
 road_ratio = (2.0 * ROAD_HALF_PX) / TEX_W
@@ -191,7 +202,7 @@ print(f"Detected JetBot width: {robot_width_m * 100:.1f} cm")
 print(f"Configured lane width: {lane_width_m * 100:.1f} cm (+{SIDE_MARGIN_M * 100:.1f} cm per side)")
 print(f"Track mat dimensions:  {MAT_WIDTH_M:.2f} m x {MAT_HEIGHT_M:.2f} m")
 
-# Build flat ground mesh with 1:1 OpenGL UV mapping
+# Build a custom flat ground mesh with explicit UV coordinates for 1:1 texture mapping
 half_w = MAT_WIDTH_M / 2.0
 half_h = MAT_HEIGHT_M / 2.0
 
@@ -219,6 +230,7 @@ floor_id = p.createMultiBody(baseMass=0, baseCollisionShapeIndex=floor_col,
 tex_id = p.loadTexture(texture_path)
 p.changeVisualShape(floor_id, -1, textureUniqueId=tex_id, specularColor=[0.05, 0.05, 0.05])
 
+# Convert 2D image centerline pixels into 3D world meter coordinates
 track_centerline_m = np.column_stack([
     (track_pts_px[:, 0] / TEX_W - 0.5) * MAT_WIDTH_M,
     (0.5 - track_pts_px[:, 1] / TEX_H) * MAT_HEIGHT_M,
@@ -236,8 +248,7 @@ INIT_CAM_YAW = 0.0
 INIT_CAM_PITCH = -65.0
 INIT_CAM_TARGET = [0.0, 0.0, 0.0]
 
-
-# 4. JOINT MAPPING, DIFFERENTIAL PHYSICS, CAMERA, LIGHTING & INPUT HELPERS
+# Map URDF joint and link names to their integer IDs instead of hardcoding indices
 joint_map = {}
 for i in range(p.getNumJoints(robot_id)):
     info = p.getJointInfo(robot_id, i)
@@ -248,7 +259,8 @@ LEFT_WHEEL = joint_map["left_wheel_hinge"]
 RIGHT_WHEEL = joint_map["right_wheel_hinge"]
 CAMERA_LINK = joint_map["camera_link"]
 
-# Zero friction on ALL non-wheel links (chassis + rear caster ball) for clean differential turns
+# Apply high lateral friction to drive wheels for grip and zero friction to chassis/caster
+# so the robot pivots smoothly during differential turns
 for link_idx in range(-1, p.getNumJoints(robot_id)):
     if link_idx in (LEFT_WHEEL, RIGHT_WHEEL):
         p.changeDynamics(
@@ -267,17 +279,15 @@ for link_idx in range(-1, p.getNumJoints(robot_id)):
             rollingFriction=0.0
         )
 
-
+# Sends normalized [-1.0, 1.0] angular velocity commands to the left and right wheel motors
 def set_wheel_speeds(left_speed, right_speed, max_rad_per_sec=16.0):
-    """Applies normalized wheel speeds in [-1.0, 1.0] to the differential drive joints."""
     p.setJointMotorControl2(robot_id, LEFT_WHEEL, p.VELOCITY_CONTROL,
                             targetVelocity=left_speed * max_rad_per_sec, force=5.0)
     p.setJointMotorControl2(robot_id, RIGHT_WHEEL, p.VELOCITY_CONTROL,
                             targetVelocity=right_speed * max_rad_per_sec, force=5.0)
 
-
+# Resets both the JetBot pose/velocities and the 3D observer camera to their initial state
 def reset_simulation_state():
-    """Resets both the JetBot pose/velocities and the 3D observer camera to initial state."""
     p.resetBasePositionAndOrientation(robot_id, posObj=START_POS, ornObj=START_ORN)
     p.resetBaseVelocity(robot_id, linearVelocity=[0.0, 0.0, 0.0], angularVelocity=[0.0, 0.0, 0.0])
     set_wheel_speeds(0.0, 0.0)
@@ -288,9 +298,8 @@ def reset_simulation_state():
         cameraTargetPosition=INIT_CAM_TARGET
     )
 
-
+# Randomizes light angle, floor brightness, and color tint to test visual robustness across lighting changes
 def randomize_lighting():
-    """Applies pronounced lighting, shadow, and color temperature shifts for Sim-to-Real robustness."""
     lx = np.random.uniform(-4.0, 4.0)
     ly = np.random.uniform(-4.0, 4.0)
     lz = np.random.uniform(0.8, 4.5)
@@ -307,9 +316,8 @@ def randomize_lighting():
     p.configureDebugVisualizer(rgbBackground=[bg, bg, bg])
     print(f"Lighting updated -> Brightness: {brightness:.2f}, LightPos: ({lx:.1f}, {ly:.1f}, {lz:.1f})")
 
-
+# Captures a 224x224 RGB image from the JetBot's front camera
 def get_jetbot_camera_image(width=224, height=224):
-    """Renders a 224x224 RGB frame from the JetBot's onboard camera_link."""
     link_state = p.getLinkState(robot_id, CAMERA_LINK, computeForwardKinematics=True)
     cam_pos = np.array(link_state[4])
     cam_orn = link_state[5]
@@ -338,24 +346,22 @@ def get_jetbot_camera_image(width=224, height=224):
     )
     return np.reshape(rgb_img, (height, width, 4))[:, :, :3].astype(np.uint8)
 
-
+# Rescales analog stick values smoothly outside the deadzone so control starts without sudden jumps
 def apply_deadzone(val, threshold=STICK_DEADZONE):
-    """Rescales analog stick input smoothly outside the deadzone to avoid drift."""
     if abs(val) < threshold:
         return 0.0
     sign = 1.0 if val > 0 else -1.0
     return sign * (abs(val) - threshold) / (1.0 - threshold)
 
-
+# Reads gamepad axes/buttons via Pygame and keyboard/camera events via PyBullet
 def process_all_inputs(prev_btn_states):
-    """Reads gamepad axes/buttons and PyBullet keyboard events."""
     throttle = 0.0
     steering = 0.0
     reset_triggered = False
     rand_light = False
     quit_triggered = False
 
-    # --- A. Read Gamepad Inputs via Pygame ---
+    # Read gamepad sticks, D-pad, and buttons
     pygame.event.pump()
     curr_btn_states = [False] * 8
     if joystick is not None:
@@ -363,14 +369,14 @@ def process_all_inputs(prev_btn_states):
         raw_steer = apply_deadzone(joystick.get_axis(0)) if num_axes > 0 else 0.0
         raw_throt = -apply_deadzone(joystick.get_axis(1)) if num_axes > 1 else 0.0
 
-        # Suppress small unintentional forward/reverse inputs during sharp lateral stick movements
+        # Zero out small accidental forward/reverse drift during pure left/right stick turns
         if abs(raw_steer) > 0.35 and abs(raw_throt) < 0.30:
             raw_throt = 0.0
 
         steering = float(np.clip(raw_steer, -1.0, 1.0))
         throttle = float(np.clip(raw_throt, -1.0, 1.0))
 
-        # Support D-Pad (hat 0) for crisp digital steering/driving
+        # Support D-pad input for digital steering and driving
         if joystick.get_numhats() > 0:
             hat_x, hat_y = joystick.get_hat(0)
             if hat_x != 0:
@@ -382,17 +388,15 @@ def process_all_inputs(prev_btn_states):
         for b in range(num_btns):
             curr_btn_states[b] = bool(joystick.get_button(b))
 
-        # Button X (index 2): Reset simulation state
+        # Edge-triggered button checks so holding a button does not trigger repeatedly
         if curr_btn_states[2] and not prev_btn_states[2]:
             reset_triggered = True
-        # Button Y (index 3): Randomize ambient lighting
         if curr_btn_states[3] and not prev_btn_states[3]:
             rand_light = True
 
-    # --- B. Read PyBullet Keyboard Events ---
+    # Read PyBullet keyboard events for fallback driving and shortcuts
     keys = p.getKeyboardEvents()
 
-    # Fallback keyboard driving (I/K throttle, J/L steering)
     if ord('i') in keys and keys[ord('i')] & p.KEY_IS_DOWN:
         throttle = 1.0
     if ord('k') in keys and keys[ord('k')] & p.KEY_IS_DOWN:
@@ -402,7 +406,7 @@ def process_all_inputs(prev_btn_states):
     if ord('l') in keys and keys[ord('l')] & p.KEY_IS_DOWN:
         steering = 1.0
 
-    # Free-camera panning with Arrow Keys & Zoom with PageUp/PageDown
+    # Pan and zoom the 3D observer camera with arrow keys and PageUp/PageDown
     cam_info = p.getDebugVisualizerCamera()
     yaw, pitch, dist, target = cam_info[8], cam_info[9], cam_info[10], list(cam_info[11])
     yaw_rad = np.radians(yaw)
@@ -450,7 +454,7 @@ def process_all_inputs(prev_btn_states):
 reset_simulation_state()
 btn_states = [False] * 8
 
-print("\n=== JETBOT SIMULATION & CONTROLLER CONTROLS ===")
+print("\nJETBOT SIMULATION & CONTROLLER CONTROLS")
 print("  Gamepad Left Stick / D-Pad / I-J-K-L : Drive JetBot")
 print("  Gamepad X / R                        : Reset JetBot and camera to start line")
 print("  Gamepad Y / Key 1                    : Randomize ambient lighting")
@@ -458,8 +462,7 @@ print("  Arrow Keys / PgUpDn                  : Pan & zoom 3D observer camera fr
 print("  Ctrl + Left Drag                     : Orbit / tilt 3D camera angle with mouse")
 print("  Q                                    : Quit simulation\n")
 
-
-# MAIN SIMULATION LOOP
+# Main simulation loop running at 240 Hz physics rate
 step = 0
 while p.isConnected():
     (throttle, steering, reset_triggered,
@@ -473,17 +476,16 @@ while p.isConnected():
     if quit_triggered:
         break
 
-    # Differential drive mixing
+    # Differential drive kinematics mixing forward speed and steering rate
     base_v = throttle * MAX_CRUISE_SPEED
     turn_v = steering * STEER_SENSITIVITY * MAX_CRUISE_SPEED
     left_cmd = float(np.clip(base_v + turn_v, -1.0, 1.0))
     right_cmd = float(np.clip(base_v - turn_v, -1.0, 1.0))
     set_wheel_speeds(left_cmd, right_cmd)
 
-    # Advance physics engine by one step (240 Hz)
     p.stepSimulation()
 
-    # Capture and display onboard JetBot camera frame with live HUD every 8 steps (~30 FPS)
+    # Render onboard JetBot camera preview with live telemetry overlay every 8 steps (~30 FPS)
     if step % 8 == 0:
         frame_rgb = get_jetbot_camera_image(224, 224)
         frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
@@ -510,7 +512,7 @@ while p.isConnected():
     step += 1
     time.sleep(1.0 / 240.0)
 
-# Close OpenCV windows and terminate PyBullet connection cleanly
+# Close OpenCV windows and terminate PyBullet and Pygame cleanly
 cv2.destroyAllWindows()
 pygame.quit()
 p.disconnect()

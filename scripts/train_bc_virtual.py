@@ -119,7 +119,7 @@ def prepare_dataloaders():
     val_df = df.iloc[:val_size].copy()
     train_df = df.iloc[val_size:].copy()
 
-    # Subsample excess straight-driving frames only in the training split to prevent class/action imbalance
+    # Subsample excess straight driving frames only in the training split to prevent class/action imbalance
     is_straight = train_df["steering"].abs() < 0.05
     straight_df = train_df[is_straight].sample(frac=KEEP_STRAIGHT_RATIO, random_state=SEED)
     curved_df = train_df[~is_straight]
@@ -146,7 +146,7 @@ def train():
     model = build_resnet18(freeze_early=False).to(device)
 
     # SmoothL1Loss (Huber loss) behaves like L2 near zero for smooth control and L1 for large errors,
-    # making training less sensitive to occasional human driving jerks
+    # making training less sensitive to occasional human driving errors
     criterion = nn.SmoothL1Loss(beta=0.1)
 
     # AdamW decouples weight decay from gradient updates for better generalization
@@ -159,7 +159,7 @@ def train():
     history = {"train_loss": [], "val_loss": []}
 
     for epoch in range(1, EPOCHS + 1):
-        # Training loop over mini-batches
+        # Training loop over mini batches
         model.train()
         train_loss_sum = 0.0
         for images, targets in train_loader:
@@ -196,7 +196,7 @@ def train():
         history["train_loss"].append(train_loss)
         history["val_loss"].append(val_loss)
 
-        # Save model weights whenever validation loss reaches a new minimum
+        # Save model weights if validation loss reaches a new minimum
         saved_tag = ""
         if val_loss < best_val_loss:
             best_val_loss = val_loss
@@ -206,7 +206,7 @@ def train():
                 "val_loss": best_val_loss,
                 "val_mae": val_mae,
             }, MODEL_PATH)
-            saved_tag = "  <-- [SAVED BEST]"
+            saved_tag = "SAVED BEST"
 
         print(f"Epoch [{epoch:02d}/{EPOCHS:02d}] | Train Loss: {train_loss:.4f} | "
               f"Val Loss: {val_loss:.4f} | Val MAE: {val_mae:.4f}{saved_tag}")
