@@ -10,28 +10,41 @@ import numpy as np
 import cv2
 import qwiic
 
-# Skip slow I2C bus scan on startup (Waveshare MotorHAT is always at address 0x60 = 96)
+# Importing the JetBot Robot library normally scans the entire I2C bus across all addresses,
+# adding several seconds to startup. Since the Waveshare MotorHAT is always located at
+# address 0x60 (96 in decimal), we override qwiic.scan to return it immediately
 qwiic.scan = lambda: [96]
 from jetbot import Robot
 
-# --- 1. MAIN SETTINGS ---
-MAX_SPEED = 0.16            # Base driving speed for the 120x80 cm track
-STEER_SENSITIVITY = 0.55    # How sharply the robot turns (matched to data collection & eval)
-STICK_DEADZONE = 0.12       # Ignores tiny joystick drift near center
-STEER_SMOOTHING = 0.25      # Smooths sudden steering jumps
-THROTTLE_SMOOTHING = 0.25   # Smooths acceleration and braking
-CONTROL_HZ = 30.0           # Main control loop speed (30 times per second)
-PORT = 8080                 # Web browser HUD & gamepad port
+# Base driving speed is kept low (16%) so the physical robot remains controllable on a compact
+# 120x80 cm indoor track while staying above the DC motors' static friction stall threshold
+MAX_SPEED = 0.16
+
+# Steering sensitivity is matched to the exact value used during data collection and evaluation
+STEER_SENSITIVITY = 0.55
+
+# Deadzone filters out small analog stick drift near zero, while exponential smoothing filters
+# abrupt thumb movements to produce smooth trajectories and avoid wheel slip
+STICK_DEADZONE = 0.12
+STEER_SMOOTHING = 0.25
+THROTTLE_SMOOTHING = 0.25
+
+# Running the main control loop at 30 Hz ensures responsive manual steering over Wi-Fi
+CONTROL_HZ = 30.0
+PORT = 8080
 
 
-# --- 2. CSI CAMERA READER (GSTREAMER) ---
+# Hardware-accelerated CSI camera reader using GStreamer.
+# Launching gst-launch-1.0 as an external process avoids OpenCV GStreamer build issues on
+# Jetson Nano and uses NVIDIA GPU hardware (nvarguscamerasrc and nvvidconv) to capture
+# 720p frames and resize them directly to 224x224 BGR
 class SimpleCamera:
     def __init__(self, width=224, height=224, fps=30):
         self.width = width
         self.height = height
+        # Calculate exact byte size per frame (3 bytes per pixel for BGR color channels)
         self.frame_size = width * height * 3
 
-        # Hardware pipeline: grab 1280x720 from CSI camera and shrink to 224x224 BGR
         cmd = [
             "gst-launch-1.0", "-q",
             "nvarguscamerasrc", "!",
@@ -44,7 +57,7 @@ class SimpleCamera:
         ]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=self.frame_size * 2)
 
-        # Read the first frame to verify the camera is working
+        # Read one initial frame synchronously to verify the camera daemon initialized properly
         raw = self.proc.stdout.read(self.frame_size)
         if len(raw) != self.frame_size:
             self.stop()
@@ -52,16 +65,19 @@ class SimpleCamera:
 
         self.frame = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
         self.running = True
+        # Run the pipe reader in a background daemon thread so reading camera frames never blocks
+        # the main motor control loop, and terminates automatically on exit
         threading.Thread(target=self._read_loop, daemon=True).start()
 
+    # Continuously drains the GStreamer stdout pipe so self.frame always holds the newest image
     def _read_loop(self):
-        # Continuously grab the latest frame in the background
         while self.running:
             raw = self.proc.stdout.read(self.frame_size)
             if len(raw) != self.frame_size:
                 break
             self.frame = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
 
+    # Cleanly stops the background reader and terminates GStreamer so the CSI camera is released
     def stop(self):
         self.running = False
         if self.proc.poll() is None:
@@ -69,7 +85,7 @@ class SimpleCamera:
             self.proc.wait(timeout=2)
 
 
-# --- 3. WEB BROWSER HUD & GAMEPAD BRIDGE ---
+# Thread-safe shared state between the background HTTP server threads and the main control loop
 latest_jpeg = None
 jpeg_lock = threading.Lock()
 
@@ -79,7 +95,10 @@ joy_steering = 0.0
 joy_boost = False
 joy_last_seen = 0.0
 
-# Simple web page that streams the camera and sends PC USB gamepad inputs to the JetBot
+# Embedded HTML/JavaScript web interface hosted directly by the JetBot.
+# Instead of pairing a Bluetooth gamepad directly to the Jetson Nano (which often suffers from
+# driver drops), we read the gamepad in the PC browser via the HTML5 Gamepad API and send
+# lightweight HTTP GET requests over Wi-Fi while watching the live MJPEG camera feed
 WEB_PAGE = f"""<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><title>JetBot Manual Control</title></head>
@@ -118,13 +137,12 @@ setInterval(() => {{
   let throt = -cleanStick(gp.axes[1] || 0);
   if (Math.abs(steer) > 0.80 && Math.abs(throt) < 0.10) throt = 0.0;
 
-  // D-Pad fallback
   if (gp.buttons[12]?.pressed) throt = 1.0;
   if (gp.buttons[13]?.pressed) throt = -1.0;
   if (gp.buttons[14]?.pressed) steer = -1.0;
   if (gp.buttons[15]?.pressed) steer = 1.0;
 
-  const boost = gp.buttons[2]?.pressed ? 1 : 0;  // Hold X for 2x speed
+  const boost = gp.buttons[2]?.pressed ? 1 : 0;
   busy = true;
   fetch(`/cmd?thr=${{throt.toFixed(3)}}&str=${{steer.toFixed(3)}}&boost=${{boost}}`).finally(() => busy = false);
 }}, 33);
@@ -134,13 +152,17 @@ setInterval(() => {{
 """.encode("utf-8")
 
 
+# Multi-threaded HTTP server so the MJPEG video stream and incoming gamepad requests
+# execute concurrently without blocking one another
 class ThreadedServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
 
+# Handles browser requests: serves the HTML UI, incoming gamepad commands, and MJPEG stream
 class WebHandler(BaseHTTPRequestHandler):
+    # Suppress default HTTP access logs so the terminal telemetry line stays clean
     def log_message(self, format, *args):
-        pass  # Silence noisy HTTP logs in terminal
+        pass
 
     def do_GET(self):
         global joy_throttle, joy_steering, joy_boost, joy_last_seen
@@ -158,6 +180,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 joy_throttle = float(np.clip(float(qs.get("thr", [0])[0]), -1.0, 1.0))
                 joy_steering = float(np.clip(float(qs.get("str", [0])[0]), -1.0, 1.0))
                 joy_boost = qs.get("boost", ["0"])[0] == "1"
+                # Store timestamp so the robot stops safely if Wi-Fi connection drops
                 joy_last_seen = time.perf_counter()
             self.send_response(204)
             self.end_headers()
@@ -177,21 +200,22 @@ class WebHandler(BaseHTTPRequestHandler):
                 pass
 
 
-# --- 4. MAIN MANUAL DRIVING LOOP ---
+# Main manual teleoperation loop for testing motors, camera alignment, and track grip
 def main():
     global latest_jpeg
 
     robot = Robot()
     camera = SimpleCamera(width=224, height=224, fps=30)
 
-    # Start web HUD server in the background
+    # Start the HTTP server in a background daemon thread
     server = ThreadedServer(("0.0.0.0", PORT), WebHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     print(f"\nHUD & Gamepad ready at: http://192.168.1.64:{PORT}")
     print("Controls: PC Gamepad (hold X for 2x speed) OR I/J/K/L keys | Space: Stop | Q: Quit\n")
 
-    # Put SSH terminal in non-blocking key mode if available
+    # Configure non-blocking raw terminal input (cbreak mode) so single keypresses work over SSH
+    # without needing to press Enter
     has_tty = sys.stdin.isatty()
     if has_tty:
         import termios, tty
@@ -209,12 +233,13 @@ def main():
             t0 = time.perf_counter()
             throttle, steering, boost = 0.0, 0.0, False
 
-            # 1. Read gamepad commands from browser (auto-stop if no signal for > 0.35s)
+            # Watchdog safety check: if no gamepad packet arrived in the last 350 ms,
+            # automatically zero out commands so the robot stops safely during Wi-Fi lag
             with cmd_lock:
                 if (t0 - joy_last_seen) < 0.35:
                     throttle, steering, boost = joy_throttle, joy_steering, joy_boost
 
-            # 2. Read optional SSH keyboard controls (I/J/K/L/Space/Q)
+            # Non-blocking SSH keyboard fallback controls
             if has_tty and select.select([sys.stdin], [], [], 0.0)[0]:
                 last_key = sys.stdin.read(1).lower()
                 last_key_time = t0
@@ -229,29 +254,31 @@ def main():
                     print("\nQuitting...")
                     break
 
-            # 3. Apply progressive stick curve and smooth out sudden movements
+            # Apply a quadratic response curve (preserving sign) for finer low-angle steering control,
+            # followed by exponential moving average filtering to avoid jerky wheel commands
             target_steer = float(np.sign(steering) * (abs(steering) ** 2.0))
             smooth_throttle += THROTTLE_SMOOTHING * (throttle - smooth_throttle)
             smooth_steer += STEER_SMOOTHING * (target_steer - smooth_steer)
             if abs(smooth_throttle) < 0.01: smooth_throttle = 0.0
             if abs(smooth_steer) < 0.01: smooth_steer = 0.0
 
-            # 4. Convert throttle + steering into left/right motor speeds
+            # Differential drive kinematics: automatically reduce forward speed in sharp turns
             speed = min(MAX_SPEED * (2.0 if boost else 1.0), 1.0)
             corner_brake = 1.0 - 0.30 * abs(smooth_steer)
             base_v = smooth_throttle * speed * corner_brake
             turn_v = smooth_steer * STEER_SENSITIVITY * speed
 
             if base_v > 0.01:
-                # Forward driving: boost outer wheel (1.4x) so inner wheel doesn't stall in turns
-                if turn_v >= 0:  # Turning right
+                # During forward turns, boost the outer wheel (1.4x) and slow the inner wheel (0.6x)
+                # instead of reversing the inner wheel, preventing the inner motor from stalling
+                if turn_v >= 0:
                     left_cmd = base_v + 1.4 * turn_v
                     right_cmd = base_v - 0.6 * turn_v
-                else:            # Turning left
+                else:
                     left_cmd = base_v + 0.6 * turn_v
                     right_cmd = base_v - 1.4 * turn_v
             else:
-                # Stationary pivot or reverse driving: symmetric wheel speeds
+                # During stationary pivot turns or reverse driving, apply symmetric wheel commands
                 left_cmd = base_v + turn_v
                 right_cmd = base_v - turn_v
 
@@ -259,7 +286,7 @@ def main():
             right_cmd = float(np.clip(right_cmd, -1.0, 1.0))
             robot.set_motors(left_cmd, right_cmd)
 
-            # 5. Render 336x336 HUD preview for the browser
+            # Upscale camera preview to 336x336, overlay live telemetry HUD, and JPEG-encode for streaming
             boost_tag = " [2X]" if boost else ""
             frame = camera.frame
             if frame is not None:
@@ -268,7 +295,7 @@ def main():
                 telem = f"Thr:{smooth_throttle:+.2f} Str:{smooth_steer:+.2f} L/R:{left_cmd:+.2f}/{right_cmd:+.2f}{boost_tag}"
                 cv2.putText(hud, telem, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
 
-                # Green steering indicator bar at bottom
+                # Visual steering bar at the bottom of the browser preview
                 steer_x = int(168 + smooth_steer * 120)
                 cv2.line(hud, (168, 315), (steer_x, 315), (0, 255, 120), 6)
                 cv2.circle(hud, (168, 315), 4, (255, 255, 255), -1)
@@ -280,6 +307,7 @@ def main():
 
             print(f"\rThr:{smooth_throttle:+.2f} | Str:{smooth_steer:+.2f} | L/R:{left_cmd:+.2f}/{right_cmd:+.2f}{boost_tag}   ", end="")
 
+            # Sleep for the remaining time in the 30 Hz control period
             elapsed = time.perf_counter() - t0
             if elapsed < dt:
                 time.sleep(dt - elapsed)
@@ -287,6 +315,7 @@ def main():
     except KeyboardInterrupt:
         print("\nStopped by user.")
     finally:
+        # Always restore terminal settings, stop the motors, release the camera, and shut down the server
         if has_tty:
             import termios
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_tty)

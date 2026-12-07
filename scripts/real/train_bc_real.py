@@ -35,30 +35,33 @@ DATASET_DIRS = [
 MODEL_PATH = os.path.join(script_dir, "best_bc_mobilenetv3_seq96.pth")
 PLOT_PATH = os.path.join(script_dir, "training_curve_mobilenetv3_seq96.png")
 
-
+# Seeds all random number generators so data splits, augmentations, and weight initialization are repeatable
 def set_seed(seed=SEED):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-
-# Sequence-aware PyTorch Dataset returning (4x96x96 stacked grayscale frames, 5-dim target)
+# PyTorch Dataset that loads 4-frame grayscale sequences and applies temporally consistent augmentations
 class JetBotGraySequenceDataset(Dataset):
     def __init__(self, samples, is_train=True):
         self.samples = samples
         self.is_train = is_train
+        # Grayscale ImageNet mean (0.449) and standard deviation (0.226) matching bc_controller.py
         self.normalize = transforms.Normalize(mean=[0.449], std=[0.226])
 
     def __len__(self):
         return len(self.samples)
 
+    # Samples random photometric and geometric augmentation parameters once per 4-frame window
+    # so every frame in the sequence undergoes the exact same transformation
     def _get_consistent_aug_params(self):
-        # Sample photometric and spatial affine parameters once per 4-frame sequence
+        # Brightness and contrast jitter simulate varying indoor ambient illumination
         b = random.uniform(0.75, 1.25)
         c = random.uniform(0.75, 1.25)
 
-        # Small camera tilt/shift jitter (~2.6% shift on 96px) prevents memorizing floor texture
+        # Small rotation, translation (~2.6% of 96 px), and scale jitter simulate camera vibrations
+        # and prevent the network from overfitting to static background landmarks
         angle = random.uniform(-2.5, 2.5)
         tx = random.uniform(-2.5, 2.5)
         ty = random.uniform(-2.5, 2.5)
@@ -67,7 +70,8 @@ class JetBotGraySequenceDataset(Dataset):
 
     def __getitem__(self, idx):
         sample = self.samples[idx]
-        target = sample["target"].copy()  # [steering, throttle, left_speed, right_speed, is_recovery]
+        # Target vector: [steering, throttle, left_speed, right_speed, is_recovery]
+        target = sample["target"].copy()
 
         do_flip = self.is_train and (random.random() < 0.5)
         if self.is_train:
@@ -75,10 +79,12 @@ class JetBotGraySequenceDataset(Dataset):
 
         frame_tensors = []
         for path in sample["img_paths"]:
+            # Load image as single-channel 8-bit grayscale ("L")
             img = Image.open(path).convert("L")
             if img.size != (IMG_SIZE, IMG_SIZE):
                 img = TF.resize(img, [IMG_SIZE, IMG_SIZE])
 
+            # Apply identical augmentations across all 4 frames only during training
             if self.is_train:
                 img = TF.adjust_brightness(img, b)
                 img = TF.adjust_contrast(img, c)
@@ -88,23 +94,28 @@ class JetBotGraySequenceDataset(Dataset):
 
             frame_tensors.append(self.normalize(TF.to_tensor(img)))
 
-        # Stack 4 grayscale frames along channel axis -> (4, 96, 96)
+        # Concatenate the 4 single-channel tensors along channel dimension -> shape (4, 96, 96)
         stacked_frames = torch.cat(frame_tensors, dim=0)
 
-        # Mirror kinematic targets symmetrically when horizontal flip is applied
+        # When flipping the image horizontally, negate the steering angle and swap left/right wheel speeds
+        # so the kinematic labels remain physically consistent with the mirrored view
         if do_flip:
             target[0] = -target[0]
             target[2], target[3] = target[3], target[2]
 
         return stacked_frames, torch.from_numpy(target)
 
-
-# Lightweight Spatio-Temporal MobileNetV3-Small designed for 20 Hz Jetson Nano inference at 96x96
+# Spatio-temporal Behavioral Cloning network built on a pre-trained MobileNetV3-Small backbone.
+# MobileNetV3-Small uses depthwise separable convolutions and Squeeze-and-Excitation blocks,
+# making it ideal for real-time 20 Hz inference on embedded hardware like the NVIDIA Jetson Nano
 class MobileNetV3SmallSequentialBC(nn.Module):
     def __init__(self, seq_len=SEQ_LEN):
         super().__init__()
         backbone = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
 
+        # Adapt the first convolutional layer from 3 RGB channels to seq_len (4) grayscale channels.
+        # We average the pre-trained RGB filter weights across the 3 color channels to get a grayscale
+        # filter, replicate it seq_len times, and scale by (3 / seq_len) to preserve activation magnitudes
         old_conv = backbone.features[0][0]
         new_conv = nn.Conv2d(
             in_channels=seq_len,
@@ -119,10 +130,13 @@ class MobileNetV3SmallSequentialBC(nn.Module):
             new_conv.weight.copy_(gray_weight.repeat(1, seq_len, 1, 1) * (3.0 / float(seq_len)))
         backbone.features[0][0] = new_conv
 
+        # Remove the ImageNet classification head and attach our custom multi-task control head
         feat_dim = backbone.classifier[0].in_features
         backbone.classifier = nn.Identity()
         self.visual_encoder = backbone
 
+        # Predict 5 outputs simultaneously: [steering, throttle, left_wheel, right_wheel, recovery_logit]
+        # Auxiliary wheel and recovery supervision helps the shared backbone learn richer road representations
         self.head = nn.Sequential(
             nn.Linear(feat_dim, 128),
             nn.Hardswish(inplace=True),
@@ -134,6 +148,8 @@ class MobileNetV3SmallSequentialBC(nn.Module):
         feats = self.visual_encoder(stacked_frames)
         raw_out = self.head(feats)
 
+        # Bound each output to its valid physical range: steering and wheels in [-1, 1] via tanh,
+        # forward throttle in [0, 1] via sigmoid, and raw recovery logit for BCEWithLogitsLoss
         steering = torch.tanh(raw_out[:, 0:1])
         throttle = torch.sigmoid(raw_out[:, 1:2])
         wheels = torch.tanh(raw_out[:, 2:4])
@@ -141,6 +157,8 @@ class MobileNetV3SmallSequentialBC(nn.Module):
         return torch.cat([steering, throttle, wheels, recov_logit], dim=1)
 
 
+# Builds contiguous 4-frame sliding windows grouped by episode, splits by whole episodes to avoid
+# data leakage, and balances straight vs recovery samples in the training split
 def build_sequence_samples(dataset_dirs):
     all_episodes = []
 
@@ -151,8 +169,11 @@ def build_sequence_samples(dataset_dirs):
             continue
 
         df = pd.read_csv(csv_file)
+        # Keep only forward-driving frames (throttle > 0.05)
         df = df[df["throttle"] > 0.05].reset_index(drop=True)
 
+        # Group strictly by (direction, episode_id) so sliding windows never cross pauses,
+        # resets, or transitions between clockwise and anticlockwise sessions
         for (direction, ep_id), group in df.groupby(["direction", "episode_id"], sort=False):
             group = group.sort_values("frame_idx").reset_index(drop=True)
             if len(group) < SEQ_LEN:
@@ -160,6 +181,7 @@ def build_sequence_samples(dataset_dirs):
 
             ep_windows = []
             for t in range(SEQ_LEN - 1, len(group)):
+                # Verify there is no large frame index gap inside the 4-frame window
                 idx_span = int(group.loc[t, "frame_idx"] - group.loc[t - SEQ_LEN + 1, "frame_idx"])
                 if idx_span > SEQ_LEN + 1:
                     continue
@@ -169,6 +191,7 @@ def build_sequence_samples(dataset_dirs):
                     for k in range(t - SEQ_LEN + 1, t + 1)
                 ]
 
+                # Pair the 4-frame history ending at time t with the control action executed at time t
                 target = group.loc[
                     t,
                     ["steering", "throttle", "left_speed", "right_speed", "is_recovery"]
@@ -185,7 +208,9 @@ def build_sequence_samples(dataset_dirs):
     if not all_episodes:
         raise RuntimeError("No valid sequence episodes found! Check dataset_gray_cw and dataset_gray_ccw.")
 
-    # Split by whole episodes (80% train / 20% val) so overlapping windows never leak across sets
+    # Split at the episode level (80% train / 20% validation) rather than shuffling individual windows.
+    # Because adjacent sliding windows share 3 out of 4 frames, splitting by whole episodes guarantees
+    # zero temporal overlap between training and validation sets
     rng = random.Random(SEED)
     rng.shuffle(all_episodes)
     n_val_ep = max(1, int(len(all_episodes) * VAL_SPLIT))
@@ -195,6 +220,7 @@ def build_sequence_samples(dataset_dirs):
     val_samples = [w for ep in val_episodes for w in ep]
     raw_train_samples = [w for ep in train_episodes for w in ep]
 
+    # Balance the training set by oversampling recovery maneuvers and slightly downsampling pure straights
     balanced_train = []
     for w in raw_train_samples:
         is_recov = w["target"][4] > 0.5
@@ -215,9 +241,13 @@ def build_sequence_samples(dataset_dirs):
     return balanced_train, val_samples
 
 
+# Custom multi-task loss combining smooth regression for continuous motor controls with
+# label-smoothed binary cross-entropy for recovery state classification
 class MultiTaskBCLoss(nn.Module):
     def __init__(self, label_smoothing=LABEL_SMOOTHING):
         super().__init__()
+        # SmoothL1Loss (beta=0.08) gives quadratic gradients near zero for precise lane centering
+        # and linear gradients for large errors so occasional human steering spikes do not destabilize training
         self.smooth_l1 = nn.SmoothL1Loss(beta=0.08)
         self.bce = nn.BCEWithLogitsLoss()
         self.eps = label_smoothing
@@ -227,13 +257,15 @@ class MultiTaskBCLoss(nn.Module):
         loss_throt = self.smooth_l1(preds[:, 1], targets[:, 1])
         loss_wheels = self.smooth_l1(preds[:, 2:4], targets[:, 2:4])
 
+        # Apply label smoothing to binary recovery targets (0 -> 0.05, 1 -> 0.95)
         smooth_recov = targets[:, 4] * (1.0 - 2.0 * self.eps) + self.eps
         loss_recov = self.bce(preds[:, 4], smooth_recov)
 
+        # Weight steering loss highest (2.5x) since lateral trajectory accuracy is the primary control objective
         total = (2.5 * loss_steer) + (0.5 * loss_throt) + (0.5 * loss_wheels) + (0.3 * loss_recov)
         return total
 
-
+# Main training and validation loop saving the checkpoint with lowest validation control error
 def train():
     set_seed(SEED)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -266,6 +298,7 @@ def train():
     train_history, val_history = [], []
 
     for epoch in range(1, EPOCHS + 1):
+        # Training phase
         model.train()
         running_train = 0.0
         for frames, targets in train_loader:
@@ -282,6 +315,7 @@ def train():
 
         epoch_train_loss = running_train / len(train_loader.dataset)
 
+        # Validation phase computing both multi-task loss and physical control MAE metrics
         model.eval()
         running_val = 0.0
         running_steer_mae = 0.0
@@ -304,6 +338,8 @@ def train():
         steer_mae = running_steer_mae / len(val_loader.dataset)
         throt_mae = running_throt_mae / len(val_loader.dataset)
         recov_acc = running_recov_correct / len(val_loader.dataset)
+
+        # Save checkpoints based on physical control MAE (steering + 0.5 * throttle) rather than raw loss
         control_metric = steer_mae + 0.5 * throt_mae
         scheduler.step()
 
@@ -335,6 +371,7 @@ def train():
             f"RecAcc: {recov_acc * 100:.1f}%{saved_tag}"
         )
 
+    # Save training and validation loss curves for model diagnostics
     plt.figure(figsize=(8, 4.5))
     plt.plot(range(1, EPOCHS + 1), train_history, label="Train Multi-Task Loss", linewidth=2)
     plt.plot(range(1, EPOCHS + 1), val_history, label="Val Multi-Task Loss", linewidth=2)

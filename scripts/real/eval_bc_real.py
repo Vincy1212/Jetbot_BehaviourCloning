@@ -12,28 +12,44 @@ import numpy as np
 import traitlets
 import qwiic
 
-# Bypass slow I2C bus scan on startup because the Waveshare MotorHAT is always at address 0x60 (96)
+# Importing the JetBot Robot library normally triggers a slow I2C bus scan across all addresses.
+# Because the Waveshare MotorHAT is always fixed at address 0x60 (96 in decimal), we override
+# qwiic.scan to return it immediately and save several seconds at startup
 qwiic.scan = lambda: [96]
 from jetbot import Robot
 from bc_controller import JetBotBCController
 
+# Use 96x96 grayscale input because 96 is an exact multiple of 32 (yielding a clean 3x3 final
+# feature map in MobileNetV3) while minimizing memory bandwidth and inference latency on Jetson Nano.
+# All speed and steering constants match collect_real_data.py 1:1 to avoid any kinematic mismatch
+IMG_SIZE = 96
+MAX_SPEED = 0.14
+STEER_SENSITIVITY = 0.55
 
-# Exact 1:1 setup matched to collect_real_data.py and control_real.py (neutral wheels)
-IMG_SIZE = 96               # 96x96 grayscale native input
-MAX_SPEED = 0.14            # Identical base speed used during data collection
-STEER_SENSITIVITY = 0.55    # Identical differential turning sharpness
-STEER_GAIN = 1.0            # Exact 1:1 steering output (no artificial gain boost)
-STEER_SMOOTHING = 0.85      # Light smoothing without phase lag (dataset labels are already smoothed)
-MIN_THROTTLE = 0.05         # Identical moving threshold (throttle > 0.05) used in dataset filtering
-CONTROL_HZ = 20.0           # Target 20 Hz inference & motor loop (matching SAVE_HZ = 20.0)
-STREAM_PORT = 8080          # Web browser controls & lightweight telemetry port
+# Keep steering gain at 1.0 so the robot executes the exact steering magnitude learned from the dataset
+STEER_GAIN = 1.0
 
+# High smoothing factor (0.85) applies only light filtering to suppress single-frame jitter without
+# introducing phase lag, since the training labels were already smoothed during data collection
+STEER_SMOOTHING = 0.85
+
+# Enforce a minimum forward throttle of 0.05 matching the dataset filter threshold so the robot
+# never stalls on carpet or slight floor unevenness
+MIN_THROTTLE = 0.05
+
+# Run the control and inference loop at exactly 20 Hz (50 ms period) to match the dataset capture rate,
+# preserving the exact temporal spacing between consecutive frames in the 4-frame sequence
+CONTROL_HZ = 20.0
+STREAM_PORT = 8080
+
+# Resolve the trained MobileNetV3 sequential weights relative to this script directory
 script_dir = os.path.dirname(os.path.abspath(__file__))
 checkpoint_path = os.path.join(script_dir, "best_bc_mobilenetv3_seq96.pth")
 
-
+# Differential drive mixer identical to collect_real_data.py so predicted actions produce the exact
+# same physical turning radius. During forward turns, boost the outer wheel (1.4x) and reduce
+# the inner wheel (0.6x) rather than reversing it, preventing the inner motor from stalling
 def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
-    """Symmetric 1:1 differential drive mixer identical to collect_real_data.py and control_real.py."""
     corner_brake = 1.0 - 0.30 * abs(steer)
     base_v = throttle * speed_limit * corner_brake
     turn_v = steer * STEER_SENSITIVITY * speed_limit
@@ -51,8 +67,10 @@ def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
 
     return float(np.clip(left_cmd, -1.0, 1.0)), float(np.clip(right_cmd, -1.0, 1.0))
 
-
-# Hardware-accelerated 96x96 Grayscale CSI Camera reader (1:1 sensor mode & exposure)
+# Hardware-accelerated GStreamer CSI camera reader producing 96x96 single-channel grayscale frames.
+# Locking exposure time between 5 ms and 33.3 ms (33333333 ns) prevents the camera sensor from
+# increasing shutter duration in shadows, which would drop the frame rate to 15 FPS and distort
+# the temporal spacing of our sequential model
 class GstPipeGrayCamera(traitlets.HasTraits):
     value = traitlets.Any()
 
@@ -62,6 +80,7 @@ class GstPipeGrayCamera(traitlets.HasTraits):
         self.height = height
         self.frame_bytes = width * height
 
+        # nvvidconv scales 720p NV12 frames down to 96x96 GRAY8 directly on the Jetson GPU
         cmd = [
             "gst-launch-1.0", "-q",
             "nvarguscamerasrc", 'exposuretimerange="5000000 33333333"', "!",
@@ -77,6 +96,7 @@ class GstPipeGrayCamera(traitlets.HasTraits):
             bufsize=self.frame_bytes * 2
         )
 
+        # Read the first frame synchronously to verify the camera hardware initialized properly
         raw = self.proc.stdout.read(self.frame_bytes)
         if len(raw) != self.frame_bytes:
             self.stop()
@@ -84,6 +104,8 @@ class GstPipeGrayCamera(traitlets.HasTraits):
 
         self.value = np.frombuffer(raw, dtype=np.uint8).reshape((height, width)).copy()
         self.running = True
+        # Continuously drain the pipe in a background daemon thread so self.value always holds
+        # the freshest camera frame without blocking neural network inference
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
@@ -94,6 +116,7 @@ class GstPipeGrayCamera(traitlets.HasTraits):
                 break
             self.value = np.frombuffer(raw, dtype=np.uint8).reshape((self.height, self.width)).copy()
 
+    # Cleanly stop the reader thread and terminate GStreamer so the camera resource is freed
     def stop(self):
         self.running = False
         if self.proc.poll() is None:
@@ -103,8 +126,8 @@ class GstPipeGrayCamera(traitlets.HasTraits):
             except subprocess.TimeoutExpired:
                 self.proc.kill()
 
-
-# Lightweight telemetry dictionary (no video encoding or image buffers)
+# Thread-safe telemetry state shared with the web dashboard. Video streaming is intentionally omitted
+# during evaluation so JPEG encoding never consumes CPU cycles or causes jitter in the 20 Hz loop
 state_lock = threading.Lock()
 telemetry_state = {
     "active": False,
@@ -119,6 +142,8 @@ telemetry_state = {
 autopilot_active = False
 reset_buffer_flag = False
 
+# Lightweight HTML/JavaScript dashboard that polls JSON telemetry every 350 ms and provides
+# remote browser buttons to pause, resume, or emergency-stop the robot over Wi-Fi
 HTML_PAGE = b"""<!DOCTYPE html>
 <html>
 <head>
@@ -188,11 +213,11 @@ setInterval(async () => {
 </html>
 """
 
-
+# Multi-threaded HTTP server so browser requests never block the real-time inference loop
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
-
+# Serves the web dashboard, JSON telemetry state, and remote start/stop endpoints
 class EvalWebHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -219,6 +244,8 @@ class EvalWebHandler(BaseHTTPRequestHandler):
 
         elif parsed.path == "/toggle":
             autopilot_active = not autopilot_active
+            # Flag a buffer reset whenever toggling autopilot so stale frames from before a pause
+            # are cleared before autonomous driving resumes
             reset_buffer_flag = True
             print(f"\nAutopilot: {'ACTIVE' if autopilot_active else 'PAUSED'}")
             self.send_response(204)
@@ -237,7 +264,8 @@ def start_web_server(port=STREAM_PORT):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
-
+# Context manager that puts the SSH terminal into non-blocking cbreak mode for single-keypress
+# control without Enter, and guarantees terminal settings are restored even if an exception occurs
 class NonBlockingTerminalKey:
     def __init__(self):
         self.enabled = sys.stdin.isatty()
@@ -264,10 +292,11 @@ class NonBlockingTerminalKey:
             return sys.stdin.read(1).lower()
         return None
 
-
+# Main autonomous evaluation loop running MobileNetV3-Small on live 96x96 grayscale sequences
 def main():
     global autopilot_active, reset_buffer_flag
 
+    # Load the 4-frame sequential neural network controller onto the Jetson GPU
     controller = JetBotBCController(checkpoint_path, img_size=(IMG_SIZE, IMG_SIZE), seq_len=4)
     print(f"Loaded MobileNetV3SmallSequentialBC ({IMG_SIZE}x{IMG_SIZE}) on device: {controller.device}")
 
@@ -294,6 +323,7 @@ def main():
                 infer_fps = 1.0 / max(t0 - last_infer_time, 1e-6)
                 last_infer_time = t0
 
+                # Check for Space (pause/resume) or Q (quit) in the SSH terminal
                 key = term_key.read_key()
                 if key == " ":
                     autopilot_active = not autopilot_active
@@ -303,6 +333,8 @@ def main():
                     print("\nQuit requested.")
                     break
 
+                # When resuming or pausing, clear the 4-frame temporal buffer and toggle Python GC
+                # so garbage collection pauses never cause latency spikes during autonomous laps
                 if reset_buffer_flag:
                     reset_buffer_flag = False
                     smooth_steer = 0.0
@@ -319,10 +351,12 @@ def main():
                 if frame_gray is None:
                     continue
 
+                # Run neural network forward pass and measure inference latency in milliseconds
                 t_inf0 = time.perf_counter()
                 pred = controller.predict(frame_gray)
                 inf_ms = (time.perf_counter() - t_inf0) * 1000.0
 
+                # Extract predicted steering, throttle, and recovery probability
                 raw_steer = float(np.clip(pred[0] * STEER_GAIN, -1.0, 1.0))
                 smooth_steer += STEER_SMOOTHING * (raw_steer - smooth_steer)
                 pred_throttle = float(np.clip(pred[1], MIN_THROTTLE, 1.0))
@@ -337,6 +371,7 @@ def main():
                     left_cmd = 0.0
                     right_cmd = 0.0
 
+                # Send I2C motor commands only when wheel speeds actually change, reducing I2C bus traffic
                 if (
                     prev_left is None
                     or abs(left_cmd - prev_left) > 1e-4
@@ -346,6 +381,7 @@ def main():
                     prev_left = left_cmd
                     prev_right = right_cmd
 
+                # Update thread-safe telemetry dictionary for the web dashboard
                 with state_lock:
                     telemetry_state["active"] = autopilot_active
                     telemetry_state["hz"] = infer_fps
@@ -356,6 +392,7 @@ def main():
                     telemetry_state["left"] = left_cmd
                     telemetry_state["right"] = right_cmd
 
+                # Print live console telemetry every 4 steps (~5 Hz) to avoid terminal I/O overhead
                 step_count += 1
                 if step_count % 4 == 0:
                     print(
@@ -365,6 +402,7 @@ def main():
                         end=""
                     )
 
+                # Sleep for the remainder of the 50 ms period to maintain a steady 20 Hz loop rate
                 elapsed = time.perf_counter() - t0
                 if elapsed < dt:
                     time.sleep(dt - elapsed)
@@ -372,6 +410,7 @@ def main():
         except KeyboardInterrupt:
             print("\nEvaluation interrupted by user.")
         finally:
+            # Always re-enable GC, stop motors, release the camera, and shut down the web server
             gc.enable()
             robot.stop()
             camera.stop()
