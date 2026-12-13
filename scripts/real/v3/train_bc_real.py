@@ -11,10 +11,9 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import models
 import torchvision.transforms.functional as TF
 
-
 # Main training hyperparameters for the spatially-aware multi-horizon Behavioral Cloning model
 SEED = 42
-IMG_SIZE = 96                   # Native 96x96 grayscale resolution (exact 32x multiple -> 3x3 spatial grid)
+IMG_SIZE = 96                   # Native 96x96 grayscale resolution
 BATCH_SIZE = 128                # Large mini-batch size maximizes CUDA Tensor Core throughput
 EPOCHS = 40                     # 40-epoch schedule with cosine decay for clean spatial-temporal convergence
 LEARNING_RATE = 2.0e-4          # Peak LR for fast convergence on the 3x3 CoordConv spatial neck
@@ -22,9 +21,9 @@ WARMUP_EPOCHS = 3               # Linear LR warmup stabilizes early updates on t
 WEIGHT_DECAY = 1.5e-3           # Moderate L2 regularization prevents overfitting to background textures
 VAL_SPLIT = 0.20                # 20% of whole episodes per (direction, type) held out for validation
 
-SEQ_LEN = 4                     # 4 consecutive grayscale frames [t-3, t-2, t-1, t] stacked as channels
+SEQ_LEN = 4                     # 4 consecutive grayscale frames stacked as channels
 TEMPORAL_INERTIA_DROP = 0.30    # Applied ONLY on steady/straight segments to prevent straight-line weaving
-LOOKAHEAD_STEPS = (2, 4)        # Auxiliary future steering targets at t+2 (~130ms) and t+4 (~260ms)
+LOOKAHEAD_STEPS = (2, 4)        # Auxiliary future steering targets at t+2 (130ms) and t+4 (260ms)
 LABEL_SMOOTHING = 0.05          # Softens binary recovery targets (0.05 / 0.95) for smooth boundary transitions
 
 # Folder and output paths (uses the v2 dataset folders and exports the upgraded checkpoint)
@@ -36,7 +35,6 @@ DATASET_DIRS = [
 MODEL_PATH = os.path.join(script_dir, "best_bc_mobilenetv3_seq96.pth")
 PLOT_PATH = os.path.join(script_dir, "training_curve_mobilenetv3_seq96.png")
 
-
 # Seeds all random number generators and enables cuDNN/TF32 hardware acceleration on CUDA GPUs
 def configure_runtime(seed=SEED):
     random.seed(seed)
@@ -47,7 +45,6 @@ def configure_runtime(seed=SEED):
         # Enable cuDNN auto-tuner for fixed 96x96 input shapes and TF32 matrix multiplications
         torch.backends.cudnn.benchmark = True
         torch.set_float32_matmul_precision("high")
-
 
 # PyTorch Dataset that reads 4-frame uint8 grayscale sequences directly from VRAM cache, applies
 # temporally consistent GPU augmentations, and selectively drops temporal inertia on steady segments
@@ -69,7 +66,7 @@ class JetBotGraySequenceDataset(Dataset):
         c = random.uniform(0.75, 1.25)
         gamma = random.uniform(0.85, 1.15)
 
-        # Small rotation, translation (~2.6% of 96 px), and scale jitter simulate camera vibrations
+        # Small rotation, translation and scale jitter simulate camera vibrations
         # and prevent the network from overfitting to static background landmarks
         angle = random.uniform(-2.5, 2.5)
         tx = random.uniform(-2.5, 2.5)
@@ -84,7 +81,7 @@ class JetBotGraySequenceDataset(Dataset):
         # Future steering vector: [steer_{t+2}, steer_{t+4}] for multi-horizon lookahead supervision
         future_steer = sample["future_steer"].copy()
 
-        # Stack the 4 VRAM-cached uint8 grayscale frames -> shape (4, 96, 96) and scale to [0, 1] on GPU
+        # Stack the 4 VRAM-cached uint8 grayscale frames on GPU
         frames_u8 = torch.stack([self.img_cache[p] for p in sample["img_paths"]], dim=0)
         stacked_frames = frames_u8.float().div_(255.0)
 
@@ -98,14 +95,14 @@ class JetBotGraySequenceDataset(Dataset):
 
             b, c, gamma, angle, translate, scale = self._get_consistent_aug_params()
 
-            # Reshape (4, 96, 96) -> (4, 1, 96, 96) so torchvision treats the 4 temporal frames
+            # Reshape (4, 96, 96) to (4, 1, 96, 96) so torchvision treats the 4 temporal frames
             # as a mini-batch of 1-channel grayscale images rather than an invalid 4-channel image
             seq_4d = stacked_frames.unsqueeze(1)
             seq_4d = TF.adjust_brightness(seq_4d, b)
             seq_4d = TF.adjust_contrast(seq_4d, c)
             seq_4d = TF.adjust_gamma(seq_4d, gamma=gamma)
 
-            # Fill rotated/shifted borders with neutral mid-gray (0.45) instead of black (0.0)
+            # Fill rotated/shifted borders with neutral mid-gray instead of black
             # so border padding is never mistaken for dark track edges
             seq_4d = TF.affine(
                 seq_4d,
@@ -126,7 +123,7 @@ class JetBotGraySequenceDataset(Dataset):
             # Remove the temporary channel dimension to restore the (4, 96, 96) tensor layout
             stacked_frames = seq_4d.squeeze(1)
 
-        # Normalize using grayscale ImageNet mean (0.449) and std (0.226) matching eval_bc_real.py
+        # Normalize using grayscale ImageNet mean and std matching eval_bc_real.py
         stacked_frames = (stacked_frames - 0.449) / 0.226
         return (
             stacked_frames,
@@ -134,17 +131,16 @@ class JetBotGraySequenceDataset(Dataset):
             torch.from_numpy(future_steer).to(self.device),
         )
 
-
-# Spatio-temporal Behavioral Cloning network preserving the 3x3 spatial feature grid (CoordConv)
+# Spatio-temporal Behavioral Cloning network preserving the 3x3 spatial feature grid
 # instead of destroying left/right and near/far geometry via global average pooling
 class MobileNetV3SmallSequentialBC(nn.Module):
     def __init__(self, seq_len=SEQ_LEN):
         super().__init__()
         backbone = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
 
-        # Adapt the first convolutional layer from 3 RGB channels to seq_len (4) grayscale channels.
+        # Adapt the first convolutional layer from 3 RGB channels to 4 grayscale channels.
         # We average the pre-trained RGB filter weights across the 3 color channels to get a grayscale
-        # filter, replicate it seq_len times, and scale by (3 / seq_len) to preserve activation magnitudes
+        # filter, replicate it seq_len times, and scale to preserve activation magnitudes
         old_conv = backbone.features[0][0]
         new_conv = nn.Conv2d(
             in_channels=seq_len,
@@ -159,7 +155,7 @@ class MobileNetV3SmallSequentialBC(nn.Module):
             new_conv.weight.copy_(gray_weight.repeat(1, seq_len, 1, 1) * (3.0 / float(seq_len)))
         backbone.features[0][0] = new_conv
 
-        # Keep the convolutional feature extractor outputting a (B, 576, 3, 3) spatial grid
+        # Keep the convolutional feature extractor outputting a spatial grid
         # where row 0 = far lookahead horizon (upcoming chicanes) and row 2 = near bumper alignment
         self.visual_features = backbone.features
 
@@ -214,7 +210,6 @@ class MobileNetV3SmallSequentialBC(nn.Module):
             future_steer = torch.tanh(self.future_head(spatial_feats))
             return out, future_steer
         return out
-
 
 # Builds contiguous 4-frame sliding windows paired with multi-horizon future targets (t+2, t+4),
 # caches all unique frames in GPU VRAM, and splits episodes stratified by (direction, is_recovery)
@@ -317,7 +312,6 @@ def build_sequence_samples(dataset_dirs, device):
     print(f"Train windows: {len(train_samples)} | Val windows: {len(val_samples)}")
     return train_samples, val_samples, img_cache
 
-
 # Multi-task loss that amplifies gradients up to 4.5x on rapid chicane steering reversals
 # (measured via |steer_{t+2} - steer_t|) so counter-steering happens without phase lag
 class MultiTaskBCLoss(nn.Module):
@@ -357,8 +351,7 @@ class MultiTaskBCLoss(nn.Module):
         )
         return total
 
-
-# Main training and validation loop using FP16 Mixed Precision (AMP) on CUDA Tensor Cores
+# Main training and validation loop using FP16 Mixed Precision on CUDA Tensor Cores
 def train():
     configure_runtime(SEED)
     use_cuda = torch.cuda.is_available()
@@ -490,7 +483,6 @@ def train():
     plt.tight_layout()
     plt.savefig(PLOT_PATH, dpi=150)
     print(f"Done! Best model saved to: {MODEL_PATH}")
-
 
 if __name__ == "__main__":
     train()

@@ -20,7 +20,6 @@ import qwiic
 qwiic.scan = lambda: [96]
 from jetbot import Robot
 
-
 # Command-line arguments to separate clockwise (cw) and anticlockwise (ccw) driving sessions
 # into distinct folders. This lets us train on one direction and test generalization on the opposite
 # direction, or balance both directions evenly during training
@@ -49,8 +48,8 @@ STEER_SENSITIVITY = 0.55
 LEFT_WHEEL_TRIM = 1
 LEFT_START_DELAY = 0.0
 
-# Deadzone prevents tiny analog stick drift near zero, while exponential smoothing filters out
-# sudden human thumb jerks so the recorded steering labels form smooth trajectories
+# Deadzone prevents analog stick drift near zero, while exponential smoothing filters out
+# sudden human jerks so the recorded steering labels form smooth trajectories
 STICK_DEADZONE = 0.12
 STEER_SMOOTHING = 0.25
 THROTTLE_SMOOTHING = 0.25
@@ -91,7 +90,7 @@ def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
     return float(np.clip(left_cmd, -1.0, 1.0)), float(np.clip(right_cmd, -1.0, 1.0))
 
 # Hardware-accelerated CSI camera reader using GStreamer. We lock the exposure time range
-# between 5 ms and 33.3 ms (33333333 ns) so the camera sensor never increases shutter time
+# between 5 ms and 33.3 ms so the camera sensor never increases shutter time
 # in dimly lit room corners, which would otherwise drop the frame rate from 30 FPS to 15 FPS
 # and break the fixed 50 ms temporal spacing required by our sequential model
 class SimpleGrayCamera:
@@ -138,7 +137,6 @@ class SimpleGrayCamera:
             self.proc.terminate()
             self.proc.wait(timeout=2)
 
-
 # Thread-safe shared variables between the background HTTP web server and the main control loop
 latest_jpeg = None
 jpeg_lock = threading.Lock()
@@ -155,8 +153,8 @@ undo_flag = False
 new_episode_flag = False
 
 # Embedded HTML/JavaScript dashboard served directly by the JetBot.
-# Instead of pairing a Bluetooth controller directly to the Jetson Nano (which often suffers from
-# driver drops), we read the gamepad in the PC browser via the HTML5 Gamepad API and send
+# Instead of pairing a Bluetooth controller directly to the Jetson Nano
+# read the gamepad in the PC browser via the HTML5 Gamepad API and send
 # lightweight HTTP GET requests over Wi-Fi while viewing the live MJPEG camera stream
 WEB_PAGE = f"""<!DOCTYPE html>
 <html>
@@ -364,7 +362,7 @@ class DatasetSaver:
             self.save_csv()
 
     # Deletes the last N recorded frames and CSV entries when the driver makes a mistake
-    # (such as hitting a wall), then starts a fresh episode so the sequence stays unbroken
+    # then starts a fresh episode so the sequence stays unbroken
     def undo_last(self, count=30):
         removed = 0
         for _ in range(min(count, len(self.rows))):
@@ -419,7 +417,7 @@ def main():
             t0 = time.perf_counter()
             throttle, steering, boost = 0.0, 0.0, False
 
-            # Watchdog safety timeout: if no gamepad packet arrived in the last 350 ms,
+            # Safety timeout: if no gamepad packet arrived in the last 350 ms,
             # automatically zero out commands so the robot stops safely on Wi-Fi lag
             with cmd_lock:
                 if (t0 - joy_last_seen) < 0.35:
@@ -469,7 +467,7 @@ def main():
                 deleted = saver.undo_last(int(SAVE_HZ * 1.5))
                 print(f"\nDeleted last {deleted} samples (PAUSED). Total: {len(saver.rows)}")
 
-            # Square the steering input (preserving sign) for finer sensitivity near center,
+            # Square the steering input for finer sensitivity near center,
             # then apply exponential moving average smoothing to both steering and throttle
             target_steer = float(np.sign(steering) * (abs(steering) ** 2.0))
             smooth_throttle += THROTTLE_SMOOTHING * (throttle - smooth_throttle)

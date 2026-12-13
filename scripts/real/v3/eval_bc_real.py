@@ -32,7 +32,7 @@ STEER_SENSITIVITY = 0.55
 # Keep steering gain at 1.0 so the robot executes the exact steering magnitude learned from the dataset
 STEER_GAIN = 1.0
 
-# High smoothing factor (0.85) applies only light filtering to suppress single-frame jitter without
+# High smoothing factor applies only light filtering to suppress single-frame jitter without
 # introducing phase lag, since the training labels were already smoothed during data collection
 STEER_SMOOTHING = 0.85
 
@@ -40,11 +40,11 @@ STEER_SMOOTHING = 0.85
 # never stalls on carpet or slight floor unevenness
 MIN_THROTTLE = 0.05
 
-# Maximum speed reduction (25%) applied automatically when the lookahead head detects an upcoming
+# Maximum speed reduction applied automatically when the lookahead head detects an upcoming
 # chicane reversal, giving the robot extra turning margin on the second corner without stalling
 CHICANE_MAX_SLOWDOWN = 0.25
 
-# Run the control and inference loop at exactly 20 Hz (50 ms period) to match the dataset capture rate,
+# Run the control and inference loop at exactly 20 Hz to match the dataset capture rate,
 # preserving the exact temporal spacing between consecutive frames in the 4-frame sequence
 CONTROL_HZ = 20.0
 STREAM_PORT = 8080
@@ -52,7 +52,6 @@ STREAM_PORT = 8080
 # Resolve the trained Chicane-Weighted Spatial MobileNetV3 sequential weights relative to this script
 script_dir = os.path.dirname(os.path.abspath(__file__))
 checkpoint_path = os.path.join(script_dir, "best_bc_mobilenetv3_seq96_v3.pth")
-
 
 # Rounds channel counts to the nearest multiple of 8 matching torchvision's MobileNetV3 builder
 def _make_divisible(v, divisor=8, min_value=None):
@@ -62,7 +61,6 @@ def _make_divisible(v, divisor=8, min_value=None):
     if new_v < 0.9 * v:
         new_v += divisor
     return new_v
-
 
 # Standard Conv2d + BatchNorm2d + Activation block matching torchvision's parameter naming (0, 1, 2)
 class Conv2dNormActivation(nn.Sequential):
@@ -75,7 +73,6 @@ class Conv2dNormActivation(nn.Sequential):
         if activation_layer is not None:
             layers.append(activation_layer(inplace=True))
         super().__init__(*layers)
-
 
 # Squeeze-and-Excitation channel attention module matching torchvision's fc1/fc2 state_dict keys
 class SqueezeExcitation(nn.Module):
@@ -95,7 +92,6 @@ class SqueezeExcitation(nn.Module):
         scale = self.scale_activation(scale)
         return x * scale
 
-
 # MobileNetV3 inverted residual bottleneck block compatible with older Jetson PyTorch/torchvision
 class InvertedResidual(nn.Module):
     def __init__(self, in_c, kernel, exp_c, out_c, use_se, nl, stride):
@@ -104,7 +100,7 @@ class InvertedResidual(nn.Module):
         act = nn.Hardswish if nl == "HS" else nn.ReLU
         layers = []
 
-        # Expansion 1x1 convolution (omitted on the first block where exp_c == in_c)
+        # Expansion 1x1 convolution
         if exp_c != in_c:
             layers.append(Conv2dNormActivation(in_c, exp_c, kernel_size=1, activation_layer=act))
 
@@ -128,7 +124,6 @@ class InvertedResidual(nn.Module):
             out = out + x
         return out
 
-
 # Builds the exact 13-stage MobileNetV3-Small feature extractor without relying on torchvision.models
 def build_mobilenet_v3_small_features(in_channels=SEQ_LEN):
     cfg = [
@@ -150,7 +145,6 @@ def build_mobilenet_v3_small_features(in_channels=SEQ_LEN):
         layers.append(InvertedResidual(in_c, k, exp_c, out_c, se, nl, s))
     layers.append(Conv2dNormActivation(96, 576, kernel_size=1, activation_layer=nn.Hardswish))
     return nn.Sequential(*layers)
-
 
 # Spatio-temporal Behavioral Cloning network preserving the 3x3 spatial feature grid (CoordConv)
 # and including future_head (t+2, t+4) to anticipate chicane reversals and modulate entry speed
@@ -204,7 +198,6 @@ class MobileNetV3SmallSequentialBC(nn.Module):
         future_steer = torch.tanh(self.future_head(spatial_feats))
         return torch.cat([steering, throttle, wheels, recov_logit, future_steer], dim=1)
 
-
 # Real-time inference wrapper managing the 4-frame sliding buffer and GPU tensor normalization
 class SpatialJetBotBCController:
     def __init__(self, ckpt_path, img_size=(IMG_SIZE, IMG_SIZE), seq_len=SEQ_LEN):
@@ -246,7 +239,6 @@ class SpatialJetBotBCController:
 
         return out_prob.cpu().numpy()
 
-
 # Differential drive mixer identical to collect_real_data.py so predicted actions produce the exact
 # same physical turning radius. During forward turns, boost the outer wheel (1.4x) and reduce
 # the inner wheel (0.6x) rather than reversing it, preventing the inner motor from stalling
@@ -268,9 +260,8 @@ def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
 
     return float(np.clip(left_cmd, -1.0, 1.0)), float(np.clip(right_cmd, -1.0, 1.0))
 
-
 # Hardware-accelerated GStreamer CSI camera reader producing 96x96 single-channel grayscale frames.
-# Locking exposure time between 5 ms and 33.3 ms (33333333 ns) prevents the camera sensor from
+# Locking exposure time between 5 ms and 33.3 ms prevents the camera sensor from
 # increasing shutter duration in shadows, which would drop the frame rate to 15 FPS and distort
 # the temporal spacing of our sequential model
 class GstPipeGrayCamera(traitlets.HasTraits):
@@ -329,7 +320,6 @@ class GstPipeGrayCamera(traitlets.HasTraits):
                 self.proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-
 
 # Thread-safe telemetry state shared with the web dashboard. Video streaming is intentionally omitted
 # during evaluation so JPEG encoding never consumes CPU cycles or causes jitter in the 20 Hz loop
@@ -421,11 +411,9 @@ setInterval(async () => {
 </html>
 """
 
-
 # Multi-threaded HTTP server so browser requests never block the real-time inference loop
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
-
 
 # Serves the web dashboard, JSON telemetry state, and remote start/stop endpoints
 class EvalWebHandler(BaseHTTPRequestHandler):
@@ -468,12 +456,10 @@ class EvalWebHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
 
-
 def start_web_server(port=STREAM_PORT):
     server = ThreadedHTTPServer(("0.0.0.0", port), EvalWebHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
-
 
 # Context manager that puts the SSH terminal into non-blocking cbreak mode for single-keypress
 # control without Enter, and guarantees terminal settings are restored even if an exception occurs
@@ -502,7 +488,6 @@ class NonBlockingTerminalKey:
         if select.select([sys.stdin], [], [], 0.0)[0]:
             return sys.stdin.read(1).lower()
         return None
-
 
 # Main autonomous evaluation loop running Spatial-CoordConv MobileNetV3-Small on live 96x96 sequences
 def main():
