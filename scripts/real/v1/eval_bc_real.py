@@ -34,15 +34,15 @@ STEER_GAIN = 1.0
 STEER_SMOOTHING = 0.85
 
 # Enforce a minimum forward throttle of 0.05 matching the dataset filter threshold so the robot
-# never stalls on carpet or slight floor unevenness
+# never stalls on slight floor unevenness
 MIN_THROTTLE = 0.05
 
-# Run the control and inference loop at exactly 20 Hz (50 ms period) to match the dataset capture rate,
+# Run the control and inference loop at 20 Hz (50 ms period) to match the dataset capture rate,
 # preserving the exact temporal spacing between consecutive frames in the 4-frame sequence
 CONTROL_HZ = 20.0
 STREAM_PORT = 8080
 
-# Resolve the trained MobileNetV3 sequential weights relative to this script directory
+# Resolve the trained MobileNetV3 sequential weights
 script_dir = os.path.dirname(os.path.abspath(__file__))
 checkpoint_path = os.path.join(script_dir, "best_bc_mobilenetv3_seq96.pth")
 
@@ -143,7 +143,7 @@ autopilot_active = False
 reset_buffer_flag = False
 
 # Lightweight HTML/JavaScript dashboard that polls JSON telemetry every 350 ms and provides
-# remote browser buttons to pause, resume, or emergency-stop the robot over Wi-Fi
+# remote browser buttons to pause, resume, or emergency-stop the robot
 HTML_PAGE = b"""<!DOCTYPE html>
 <html>
 <head>
@@ -304,7 +304,7 @@ def main():
     camera = GstPipeGrayCamera(width=IMG_SIZE, height=IMG_SIZE, fps=30)
     web_server = start_web_server(STREAM_PORT)
 
-    print("\n=== MOBILENETV3-SMALL 96x96 EVALUATION (NO VIDEO | 1:1 NEUTRAL SETUP) ===")
+    print("\nMOBILENETV3-SMALL 96x96 EVALUATION (NO VIDEO | 1:1 NEUTRAL SETUP)")
     print(f"  Web Controls & Telemetry : http://192.168.1.64:{STREAM_PORT}")
     print("  Space                    : Pause / Resume autonomous driving (starts PAUSED)")
     print("  Key Q / Ctrl+C           : Quit evaluation\n")
@@ -392,7 +392,7 @@ def main():
                     telemetry_state["left"] = left_cmd
                     telemetry_state["right"] = right_cmd
 
-                # Print live console telemetry every 4 steps (~5 Hz) to avoid terminal I/O overhead
+                # Print live console telemetry every 4 steps to avoid terminal I/O overhead
                 step_count += 1
                 if step_count % 4 == 0:
                     print(
