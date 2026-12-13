@@ -46,7 +46,7 @@ STREAM_PORT = 8080
 script_dir = os.path.dirname(os.path.abspath(__file__))
 checkpoint_path = os.path.join(script_dir, "best_bc_mobilenetv3_seq96.pth")
 
-# Differential drive mixer identical to collect_real_data.py so predicted actions produce the exact
+# Differential drive mixer identical to collect_real_data.py so predicted actions produce the
 # same physical turning radius. During forward turns, boost the outer wheel (1.4x) and reduce
 # the inner wheel (0.6x) rather than reversing it, preventing the inner motor from stalling
 def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
@@ -68,7 +68,7 @@ def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
     return float(np.clip(left_cmd, -1.0, 1.0)), float(np.clip(right_cmd, -1.0, 1.0))
 
 # Hardware-accelerated GStreamer CSI camera reader producing 96x96 single-channel grayscale frames.
-# Locking exposure time between 5 ms and 33.3 ms (33333333 ns) prevents the camera sensor from
+# Locking exposure time between 5 ms and 33.3 ms prevents the camera sensor from
 # increasing shutter duration in shadows, which would drop the frame rate to 15 FPS and distort
 # the temporal spacing of our sequential model
 class GstPipeGrayCamera(traitlets.HasTraits):
@@ -304,7 +304,7 @@ def main():
     camera = GstPipeGrayCamera(width=IMG_SIZE, height=IMG_SIZE, fps=30)
     web_server = start_web_server(STREAM_PORT)
 
-    print("\n=== MOBILENETV3-SMALL 96x96 EVALUATION (NO VIDEO | 1:1 NEUTRAL SETUP) ===")
+    print("\nMOBILENETV3-SMALL 96x96 EVALUATION (NO VIDEO | 1:1 NEUTRAL SETUP)")
     print(f"  Web Controls & Telemetry : (ip of the Jetbot Oled):{STREAM_PORT}")
     print("  Space                    : Pause / Resume autonomous driving (starts PAUSED)")
     print("  Key Q / Ctrl+C           : Quit evaluation\n")

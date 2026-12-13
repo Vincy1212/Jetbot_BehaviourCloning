@@ -11,21 +11,19 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import models
 import torchvision.transforms.functional as TF
 
-
 # Main training hyperparameters and architectural constants
 SEED = 42
-IMG_SIZE = 96                   # Native 96x96 grayscale resolution (exact 32x multiple -> 3x3 final feature map)
-BATCH_SIZE = 64                 # Stable mini-batch size for smooth gradient estimates across sequential windows
-EPOCHS = 45                     # Extended 45-epoch schedule for finer convergence while checkpointing best val MAE
-LEARNING_RATE = 1.5e-4          # Slightly gentler peak LR allows higher precision without overshooting minima
-WARMUP_EPOCHS = 3               # Linear LR warmup stabilizes early updates on the adapted 4-channel stem layer
-WEIGHT_DECAY = 2e-3             # Stronger L2 regularization prevents overfitting during the 45-epoch run
+IMG_SIZE = 96                   # Native 96x96 grayscale resolution (exact 32x multiple = 3x3 final feature map)
+BATCH_SIZE = 64                 # Fast, stable gradient updates across 6,300 sequential windows
+EPOCHS = 30                     # 30-epoch cosine schedule for high precision without overfitting
+LEARNING_RATE = 2e-4            # Optimal peak LR for MobileNetV3-Small depthwise separable layers
+WEIGHT_DECAY = 1e-3             # L2 regularization prevents overfitting on track surface textures
 VAL_SPLIT = 0.20                # 20% of whole episodes per direction held out for unbiased sequence validation
 
-SEQ_LEN = 4                     # 4 consecutive grayscale frames [t-3, t-2, t-1, t] stacked as channels
-KEEP_STRAIGHT_RATIO = 1.0       # Keeps 100% of pure straights so straight-line tracking stays crisp
-RECOVERY_REPEAT = 1             # No artificial oversampling so natural straight/curve/recovery balance is preserved
-LABEL_SMOOTHING = 0.05          # Softens binary recovery targets (0.05 / 0.95) for smooth boundary transitions
+SEQ_LEN = 4                     # 4 consecutive grayscale frames stacked as channels
+KEEP_STRAIGHT_RATIO = 1.0       # Keeps 100% of pure straights
+RECOVERY_REPEAT = 1             # No artificial oversampling
+LABEL_SMOOTHING = 0.05          # Softens binary recovery targets for smooth boundary transitions
 
 # Folder and output paths
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -36,14 +34,12 @@ DATASET_DIRS = [
 MODEL_PATH = os.path.join(script_dir, "best_bc_mobilenetv3_seq96.pth")
 PLOT_PATH = os.path.join(script_dir, "training_curve_mobilenetv3_seq96.png")
 
-
 # Seeds all random number generators so data splits, augmentations, and weight initialization are repeatable
 def set_seed(seed=SEED):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-
 
 # PyTorch Dataset that loads 4-frame grayscale sequences from a RAM cache and applies
 # vectorized, temporally consistent augmentations across the entire 4-frame tensor at once
@@ -57,14 +53,14 @@ class JetBotGraySequenceDataset(Dataset):
         return len(self.samples)
 
     # Samples random photometric and geometric augmentation parameters once per 4-frame window
-    # so every frame in the sequence undergoes the exact same transformation
+    # so every frame in the sequence undergoes the same transformation
     def _get_consistent_aug_params(self):
         # Brightness, contrast, and gamma jitter simulate varying indoor ambient illumination and shadows
         b = random.uniform(0.75, 1.25)
         c = random.uniform(0.75, 1.25)
         gamma = random.uniform(0.85, 1.15)
 
-        # Small rotation, translation (~2.6% of 96 px), and scale jitter simulate camera vibrations
+        # Small rotation, translation and scale jitter simulate camera vibrations
         # and prevent the network from overfitting to static background landmarks
         angle = random.uniform(-2.5, 2.5)
         tx = random.uniform(-2.5, 2.5)
@@ -77,7 +73,7 @@ class JetBotGraySequenceDataset(Dataset):
         # Target vector: [steering, throttle, left_speed, right_speed, is_recovery]
         target = sample["target"].copy()
 
-        # Stack the 4 cached uint8 grayscale frames -> shape (4, 96, 96) and scale to [0, 1]
+        # Stack the 4 cached uint8 grayscale frames, shape (4, 96, 96) and scale to [0, 1]
         frames_u8 = torch.stack([self.img_cache[p] for p in sample["img_paths"]], dim=0)
         stacked_frames = frames_u8.float().div_(255.0)
 
@@ -85,7 +81,7 @@ class JetBotGraySequenceDataset(Dataset):
         if self.is_train:
             b, c, gamma, angle, translate, scale = self._get_consistent_aug_params()
 
-            # Reshape (4, 96, 96) -> (4, 1, 96, 96) so torchvision treats the 4 temporal frames
+            # Reshape so torchvision treats the 4 temporal frames
             # as a mini-batch of 1-channel grayscale images rather than an invalid 4-channel image
             seq_4d = stacked_frames.unsqueeze(1)
             seq_4d = TF.adjust_brightness(seq_4d, b)
@@ -110,10 +106,10 @@ class JetBotGraySequenceDataset(Dataset):
                 target[0] = -target[0]
                 target[2], target[3] = target[3], target[2]
 
-            # Remove the temporary channel dimension to restore the (4, 96, 96) tensor layout
+            # Remove the temporary channel dimension to restore the tensor layout
             stacked_frames = seq_4d.squeeze(1)
 
-        # Normalize using grayscale ImageNet mean (0.449) and std (0.226) matching bc_controller.py
+        # Normalize using grayscale ImageNet mean and std matching bc_controller.py
         stacked_frames = (stacked_frames - 0.449) / 0.226
         return stacked_frames, torch.from_numpy(target)
 
@@ -126,9 +122,9 @@ class MobileNetV3SmallSequentialBC(nn.Module):
         super().__init__()
         backbone = models.mobilenet_v3_small(weights=models.MobileNet_V3_Small_Weights.DEFAULT)
 
-        # Adapt the first convolutional layer from 3 RGB channels to seq_len (4) grayscale channels.
-        # We average the pre-trained RGB filter weights across the 3 color channels to get a grayscale
-        # filter, replicate it seq_len times, and scale by (3 / seq_len) to preserve activation magnitudes
+        # Adapt the first convolutional layer from 3 RGB channels to 4 grayscale channels.
+        # Average the pre-trained RGB filter weights across the 3 color channels to get a grayscale
+        # filter, replicate it seq_len times, and scale to preserve activation magnitudes
         old_conv = backbone.features[0][0]
         new_conv = nn.Conv2d(
             in_channels=seq_len,
@@ -149,7 +145,7 @@ class MobileNetV3SmallSequentialBC(nn.Module):
         self.visual_encoder = backbone
 
         # Predict 5 outputs simultaneously: [steering, throttle, left_wheel, right_wheel, recovery_logit]
-        # Slightly higher dropout (0.30) keeps the control head regularized over 45 epochs
+        # Slightly higher dropout keeps the control head regularized over 45 epochs
         self.head = nn.Sequential(
             nn.Linear(feat_dim, 128),
             nn.Hardswish(inplace=True),
@@ -168,7 +164,6 @@ class MobileNetV3SmallSequentialBC(nn.Module):
         wheels = torch.tanh(raw_out[:, 2:4])
         recov_logit = raw_out[:, 4:5]
         return torch.cat([steering, throttle, wheels, recov_logit], dim=1)
-
 
 # Builds contiguous 4-frame sliding windows grouped by episode, preloads all unique frames into RAM,
 # and splits whole episodes stratified by driving direction (CW and CCW) to prevent data leakage
@@ -229,7 +224,7 @@ def build_sequence_samples(dataset_dirs):
     if not episodes_by_dir:
         raise RuntimeError("No valid sequence episodes found! Check dataset_gray_cw and dataset_gray_ccw.")
 
-    # Split at the episode level stratified by direction (20% CW + 20% CCW) rather than shuffling
+    # Split at the episode level stratified by direction rather than shuffling
     # individual windows, guaranteeing zero temporal overlap and balanced directional evaluation
     rng = random.Random(SEED)
     train_episodes, val_episodes = [], []
@@ -264,13 +259,12 @@ def build_sequence_samples(dataset_dirs):
     print(f"Train windows: {len(balanced_train)} ({recov_count} recovery) | Val windows: {len(val_samples)}")
     return balanced_train, val_samples, img_cache
 
-
 # Custom multi-task loss combining tight smooth regression for continuous motor controls with
 # label-smoothed binary cross-entropy for recovery state classification
 class MultiTaskBCLoss(nn.Module):
     def __init__(self, label_smoothing=LABEL_SMOOTHING):
         super().__init__()
-        # Tighter beta (0.04) enforces sharper micro-corrections near straight centerlines
+        # Tighter beta enforces sharper micro-corrections near straight centerlines
         # while still protecting against occasional human joystick spikes via linear tails
         self.smooth_l1 = nn.SmoothL1Loss(beta=0.04)
         self.bce = nn.BCEWithLogitsLoss()
@@ -281,11 +275,11 @@ class MultiTaskBCLoss(nn.Module):
         loss_throt = self.smooth_l1(preds[:, 1], targets[:, 1])
         loss_wheels = self.smooth_l1(preds[:, 2:4], targets[:, 2:4])
 
-        # Apply label smoothing to binary recovery targets (0 -> 0.05, 1 -> 0.95)
+        # Apply label smoothing to binary recovery targets
         smooth_recov = targets[:, 4] * (1.0 - 2.0 * self.eps) + self.eps
         loss_recov = self.bce(preds[:, 4], smooth_recov)
 
-        # Weight steering loss highest (2.5x) since lateral trajectory accuracy is the primary control objective
+        # Weight steering loss highest since lateral trajectory accuracy is the primary control objective
         total = (2.5 * loss_steer) + (0.5 * loss_throt) + (0.5 * loss_wheels) + (0.3 * loss_recov)
         return total
 

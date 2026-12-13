@@ -20,9 +20,8 @@ import qwiic
 qwiic.scan = lambda: [96]
 from jetbot import Robot
 
-
 # Command-line arguments to separate clockwise (cw) and anticlockwise (ccw) driving sessions
-# into distinct folders. This lets us train on one direction and test generalization on the opposite
+# into distinct folders. This lets train on one direction and test generalization on the opposite
 # direction, or balance both directions evenly during training
 parser = argparse.ArgumentParser(description="Collect 96x96 grayscale sequential BC data on physical JetBot.")
 parser.add_argument(
@@ -71,7 +70,7 @@ CSV_PATH = os.path.join(DATASET_DIR, "labels.csv")
 # Differential drive mixer shared between data collection and autonomous evaluation so the
 # physical kinematics match 1:1. During forward turns, boost the outer wheel (1.4x) and
 # reduce the inner wheel (0.6x) rather than reversing the inner wheel, preventing the inner tire
-# from stalling or scrubbing on the floor, while gently slowing down in sharp corners
+# from stalling or scrubbing on the floor, while slowing down in sharp corners
 def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
     corner_brake = 1.0 - 0.30 * abs(steer)
     base_v = throttle * speed_limit * corner_brake
@@ -275,7 +274,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 joy_throttle = float(np.clip(float(qs.get("thr", [0])[0]), -1.0, 1.0))
                 joy_steering = float(np.clip(float(qs.get("str", [0])[0]), -1.0, 1.0))
                 joy_boost = qs.get("boost", ["0"])[0] == "1"
-                
+
                 # Record timestamp so the robot stops automatically if Wi-Fi connection drops
                 joy_last_seen = time.perf_counter()
             self.send_response(204)
@@ -562,7 +561,6 @@ def main():
         server.shutdown()
         saver.save_csv()
         print(f"Done. Total saved samples in '{DATASET_DIR}': {len(saver.rows)}")
-
 
 if __name__ == "__main__":
     main()

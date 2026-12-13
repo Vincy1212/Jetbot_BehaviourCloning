@@ -20,9 +20,8 @@ import qwiic
 qwiic.scan = lambda: [96]
 from jetbot import Robot
 
-
 # Command-line arguments to separate clockwise (cw) and anticlockwise (ccw) driving sessions
-# into distinct folders. This lets us train on one direction and test generalization on the opposite
+# into distinct folders. This lets train on one direction and test generalization on the opposite
 # direction, or balance both directions evenly during training
 parser = argparse.ArgumentParser(description="Collect 96x96 grayscale sequential BC data on physical JetBot.")
 parser.add_argument(
@@ -49,8 +48,8 @@ STEER_SENSITIVITY = 0.55
 LEFT_WHEEL_TRIM = 1
 LEFT_START_DELAY = 0.0
 
-# Deadzone prevents tiny analog stick drift near zero, while exponential smoothing filters out
-# sudden human thumb jerks so the recorded steering labels form smooth trajectories
+# Deadzone prevents analog stick drift near zero, while exponential smoothing filters out
+# sudden human jerks so the recorded steering labels form smooth trajectories
 STICK_DEADZONE = 0.12
 STEER_SMOOTHING = 0.25
 THROTTLE_SMOOTHING = 0.25
@@ -69,9 +68,9 @@ IMAGES_DIR = os.path.join(DATASET_DIR, "images")
 CSV_PATH = os.path.join(DATASET_DIR, "labels.csv")
 
 # Differential drive mixer shared between data collection and autonomous evaluation so the
-# physical kinematics match 1:1. During forward turns, we boost the outer wheel (1.4x) and
+# physical kinematics match 1:1. During forward turns, boost the outer wheel (1.4x) and
 # reduce the inner wheel (0.6x) rather than reversing the inner wheel, preventing the inner tire
-# from stalling or scrubbing on the floor, while gently slowing down in sharp corners
+# from stalling or scrubbing on the floor, while slowing down in sharp corners
 def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
     corner_brake = 1.0 - 0.30 * abs(steer)
     base_v = throttle * speed_limit * corner_brake
@@ -91,8 +90,8 @@ def compute_wheel_commands(steer, throttle, speed_limit=MAX_SPEED):
     return float(np.clip(left_cmd, -1.0, 1.0)), float(np.clip(right_cmd, -1.0, 1.0))
 
 # Hardware-accelerated CSI camera reader using GStreamer. We lock the exposure time range
-# between 5 ms and 33.3 ms (33333333 ns) so the camera sensor never increases shutter time
-# in dimly lit room corners, which would otherwise drop the frame rate from 30 FPS to 15 FPS
+# between 5 ms and 33.3 ms so the camera sensor never increases shutter time
+# in dimly lit room, which would otherwise drop the frame rate from 30 FPS to 15 FPS
 # and break the fixed 50 ms temporal spacing required by our sequential model
 class SimpleGrayCamera:
     def __init__(self, width=IMG_SIZE, height=IMG_SIZE, fps=30):
@@ -152,8 +151,8 @@ undo_flag = False
 new_episode_flag = False
 
 # Embedded HTML/JavaScript dashboard served directly by the JetBot.
-# Instead of pairing a Bluetooth controller directly to the Jetson Nano (which often suffers from
-# driver drops), we read the gamepad in the PC browser via the HTML5 Gamepad API and send
+# Instead of pairing a Bluetooth controller directly to the Jetson Nano
+# read the gamepad in the PC browser via the HTML5 Gamepad API and send
 # lightweight HTTP GET requests over Wi-Fi while viewing the live MJPEG camera stream
 WEB_PAGE = f"""<!DOCTYPE html>
 <html>
@@ -275,6 +274,7 @@ class WebHandler(BaseHTTPRequestHandler):
                 joy_throttle = float(np.clip(float(qs.get("thr", [0])[0]), -1.0, 1.0))
                 joy_steering = float(np.clip(float(qs.get("str", [0])[0]), -1.0, 1.0))
                 joy_boost = qs.get("boost", ["0"])[0] == "1"
+
                 # Record timestamp so the robot stops automatically if Wi-Fi connection drops
                 joy_last_seen = time.perf_counter()
             self.send_response(204)
@@ -561,7 +561,6 @@ def main():
         server.shutdown()
         saver.save_csv()
         print(f"Done. Total saved samples in '{DATASET_DIR}': {len(saver.rows)}")
-
 
 if __name__ == "__main__":
     main()

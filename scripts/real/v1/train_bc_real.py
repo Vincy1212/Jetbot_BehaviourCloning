@@ -11,7 +11,6 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import models
 import torchvision.transforms.functional as TF
 
-
 # Main training hyperparameters and architectural constants
 SEED = 42
 IMG_SIZE = 96                   # Native 96x96 grayscale resolution (exact 32x multiple = 3x3 final feature map)
@@ -35,14 +34,12 @@ DATASET_DIRS = [
 MODEL_PATH = os.path.join(script_dir, "best_bc_mobilenetv3_seq96.pth")
 PLOT_PATH = os.path.join(script_dir, "training_curve_mobilenetv3_seq96.png")
 
-
 # Seeds all random number generators so data splits, augmentations, and weight initialization are repeatable
 def set_seed(seed=SEED):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-
 
 # PyTorch Dataset that loads 4-frame grayscale sequences from a RAM cache and applies
 # vectorized, temporally consistent augmentations across the entire 4-frame tensor at once
@@ -56,7 +53,7 @@ class JetBotGraySequenceDataset(Dataset):
         return len(self.samples)
 
     # Samples random photometric and geometric augmentation parameters once per 4-frame window
-    # so every frame in the sequence undergoes the exact same transformation
+    # so every frame in the sequence undergoes the same transformation
     def _get_consistent_aug_params(self):
         # Brightness and contrast jitter simulate varying indoor ambient illumination
         b = random.uniform(0.75, 1.25)
@@ -166,7 +163,6 @@ class MobileNetV3SmallSequentialBC(nn.Module):
         recov_logit = raw_out[:, 4:5]
         return torch.cat([steering, throttle, wheels, recov_logit], dim=1)
 
-
 # Builds contiguous 4-frame sliding windows grouped by episode, preloads all unique frames into RAM,
 # and splits whole episodes stratified by driving direction (CW and CCW) to prevent data leakage
 def build_sequence_samples(dataset_dirs):
@@ -261,7 +257,6 @@ def build_sequence_samples(dataset_dirs):
     print(f"Train windows: {len(balanced_train)} ({recov_count} recovery) | Val windows: {len(val_samples)}")
     return balanced_train, val_samples, img_cache
 
-
 # Custom multi-task loss combining smooth regression for continuous motor controls with
 # label-smoothed binary cross-entropy for recovery state classification
 class MultiTaskBCLoss(nn.Module):
@@ -278,7 +273,7 @@ class MultiTaskBCLoss(nn.Module):
         loss_throt = self.smooth_l1(preds[:, 1], targets[:, 1])
         loss_wheels = self.smooth_l1(preds[:, 2:4], targets[:, 2:4])
 
-        # Apply label smoothing to binary recovery targets (0 -> 0.05, 1 -> 0.95)
+        # Apply label smoothing to binary recovery targets
         smooth_recov = targets[:, 4] * (1.0 - 2.0 * self.eps) + self.eps
         loss_recov = self.bce(preds[:, 4], smooth_recov)
 
