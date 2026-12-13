@@ -304,8 +304,8 @@ def main():
     camera = GstPipeGrayCamera(width=IMG_SIZE, height=IMG_SIZE, fps=30)
     web_server = start_web_server(STREAM_PORT)
 
-    print("\nMOBILENETV3-SMALL 96x96 EVALUATION (NO VIDEO | 1:1 NEUTRAL SETUP)")
-    print(f"  Web Controls & Telemetry : http://192.168.1.64:{STREAM_PORT}")
+    print("\n=== MOBILENETV3-SMALL 96x96 EVALUATION (NO VIDEO | 1:1 NEUTRAL SETUP) ===")
+    print(f"  Web Controls & Telemetry : (ip of the Jetbot Oled):{STREAM_PORT}")
     print("  Space                    : Pause / Resume autonomous driving (starts PAUSED)")
     print("  Key Q / Ctrl+C           : Quit evaluation\n")
 

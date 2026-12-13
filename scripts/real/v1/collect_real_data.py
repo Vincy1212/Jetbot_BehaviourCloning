@@ -389,7 +389,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     print(f"\nGRAYSCALE {IMG_SIZE}x{IMG_SIZE} Mode | Direction: {TRACK_DIRECTION.upper()} | Speed: {MAX_SPEED} | Saving to: {DATASET_DIR} (Samples: {len(saver.rows)})")
-    print(f"HUD & Gamepad ready at: http://192.168.1.64:{PORT}")
+    print(f"HUD & Gamepad ready at: (ip of the Jetbot Oled):{PORT}")
     print("Controls: Left Stick = Drive | A / R = REC | Y / C = Recovery Tag | B / Z = Undo | Q = Quit\n")
 
     # Configure non-blocking raw terminal input (cbreak mode) so single keypresses work over SSH
