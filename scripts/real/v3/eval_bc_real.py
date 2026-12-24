@@ -276,13 +276,14 @@ class GstPipeGrayCamera(traitlets.HasTraits):
         # nvvidconv scales 720p NV12 frames down to 96x96 GRAY8 directly on the Jetson GPU
         cmd = [
             "gst-launch-1.0", "-q",
-            "nvarguscamerasrc", 'exposuretimerange="5000000 33333333"', "!",
+            "nvarguscamerasrc",
+            'exposuretimerange="5000000 33333333"', 
             'gainrange="1 16"',
             'ispdigitalgainrange="1 8"', "!",
-            f"video/x-raw(memory:NVMM),width=1280,height=720,format=NV12,framerate={fps}/1", "!",
+             f"video/x-raw(memory:NVMM),width=1280,height=720,format=NV12,framerate={fps}/1", "!",
             "nvvidconv", "!",
             f"video/x-raw,width={width},height={height},format=GRAY8", "!",
-            "fdsink", "fd=1"
+            "fdsink", "fd=1",
         ]
         self.proc = subprocess.Popen(
             cmd,
